@@ -30,6 +30,7 @@ const files = [
   'desk-labels-cement.test.js',
   'desk-shortcuts-persist.test.js',
   'message-store.test.js',
+  'pg-pool-idle-error.test.js',
 ];
 
 let failed = 0;
