@@ -52,6 +52,17 @@ function getSharedPool(connectionString) {
     max: 5,
     connectionTimeoutMillis: 15000,
   });
+  // Idle clients emit 'error' on the pool when the server/NAT drops them.
+  // Without a listener Node throws Unhandled 'error' event and the process
+  // exits — after webhook early 200 that permanently drops in-flight messages.
+  // pg-pool already discards the broken client; the next query opens a fresh one.
+  pool.on('error', (err) => {
+    // eslint-disable-next-line no-console
+    console.error(
+      '[pg] idle client error (connection dropped)',
+      err && err.message ? err.message : err
+    );
+  });
   pools.set(normalizedUrl, pool);
   return pool;
 }
