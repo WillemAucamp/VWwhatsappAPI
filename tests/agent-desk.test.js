@@ -18,7 +18,10 @@ const { createMessageStore } = require('../src/agent/messageStore');
 const { createShortcutStore } = require('../src/agent/shortcutStore');
 const { createLabelStore } = require('../src/agent/labelStore');
 const { createChatReadStore } = require('../src/agent/chatReadStore');
-const { createAgentRouter } = require('../src/agent/routes');
+const {
+  createAgentRouter,
+  buildContentDispositionHeader,
+} = require('../src/agent/routes');
 const { MemorySessionStore } = require('../src/session/store');
 const { FsmEngine } = require('../src/engine/fsmEngine');
 
@@ -582,6 +585,39 @@ async function testMessageStoreAndApis() {
       String(downloadMedia.headers.get('content-disposition') || '').includes('payslip.png')
     );
 
+    // Customer PDFs often keep Word/macOS en-dashes in the filename. Node rejects
+    // those in Content-Disposition → 500 with bytes still stored. Must still download.
+    const pdfBytes = Buffer.from('%PDF-1.4 en-dash payslip');
+    const inboundDoc = await messageStore.append({
+      waNumber: '27821234567',
+      direction: 'in',
+      source: 'customer',
+      text: '[Document: Payslip – March.pdf]',
+      mediaKind: 'document',
+      mediaMime: 'application/pdf',
+      mediaFilename: 'Payslip – March.pdf',
+      mediaByteLength: pdfBytes.length,
+      mediaBuffer: pdfBytes,
+    });
+    const docDownload = await fetch(
+      `http://127.0.0.1:${port}/agent/api/chats/27821234567/messages/${inboundDoc.id}/media?download=1`,
+      { headers: { Authorization: 'Bearer desk-secret' } }
+    );
+    const docCd = String(docDownload.headers.get('content-disposition') || '');
+    const docBody = Buffer.from(await docDownload.arrayBuffer());
+    assert.strictEqual(
+      docDownload.status,
+      200,
+      'en-dash document download must not 500; cd=' + docCd
+    );
+    assert.ok(docCd.startsWith('attachment'), docCd);
+    assert.ok(docCd.includes('filename='), docCd);
+    assert.ok(
+      docCd.includes("filename*=UTF-8''") || docCd.includes('Payslip'),
+      'must expose a usable filename for en-dash originals: ' + docCd
+    );
+    assert.ok(docBody.equals(pdfBytes), 'document bytes must still be returned');
+
     // Paste-image media reply (mocked Graph send).
     const tinyPngBase64 =
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -752,7 +788,62 @@ async function testInboxSurvivesHangingLabels() {
   }
 }
 
+function testContentDispositionHeaderSafeForUnicodeFilenames() {
+  const ascii = buildContentDispositionHeader('quote.pdf', true);
+  assert.strictEqual(ascii, 'attachment; filename="quote.pdf"');
+
+  const accented = buildContentDispositionHeader('Résumé.pdf', false);
+  assert.strictEqual(accented, 'inline; filename="Résumé.pdf"');
+
+  const enDash = buildContentDispositionHeader('Payslip – March.pdf', true);
+  assert.ok(enDash.startsWith('attachment; filename="'));
+  assert.ok(
+    enDash.includes("filename*=UTF-8''"),
+    'en-dash names need RFC 5987 filename*: ' + enDash
+  );
+  assert.ok(
+    enDash.includes(encodeURIComponent('Payslip – March.pdf')),
+    enDash
+  );
+
+  // Must not throw when set as a real HTTP header.
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      try {
+        res.setHeader('Content-Disposition', enDash);
+        res.end('ok');
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(String(err && err.message ? err.message : err));
+      }
+    });
+    server.listen(0, () => {
+      http
+        .get('http://127.0.0.1:' + server.address().port, (res) => {
+          let body = '';
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => {
+            server.close();
+            try {
+              assert.strictEqual(res.statusCode, 200, body);
+              // eslint-disable-next-line no-console
+              console.log('✓ Content-Disposition safe for Unicode document names');
+              resolve();
+            } catch (err) {
+              reject(err);
+            }
+          });
+        })
+        .on('error', reject);
+    });
+  });
+}
+
 async function main() {
+  await testContentDispositionHeaderSafeForUnicodeFilenames();
   await testMessageStoreAndApis();
   await testThreadOpenReturnsWhenLabelWriteFails();
   await testInboxSurvivesHangingLabels();

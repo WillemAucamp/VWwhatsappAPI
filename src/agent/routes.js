@@ -28,6 +28,45 @@ function sendStoreError(res, err) {
   return res.status(status).json({ error: err.message || String(err) });
 }
 
+/**
+ * Build a Content-Disposition value Node can setHeader without throwing.
+ * Customer WhatsApp documents often keep Word/macOS names with en-dashes
+ * (Payslip – March.pdf). Those code points are outside Latin-1, and Node
+ * rejects them in header values → 500 with bytes still on disk. Use an
+ * ASCII/Latin-1 filename= fallback and RFC 5987 filename* for the original.
+ */
+function buildContentDispositionHeader(filename, asAttachment) {
+  const raw = String(filename == null ? 'file' : filename)
+    .replace(/[/\\]/g, '_')
+    .replace(/[\r\n"]/g, '_')
+    .trim();
+  const name = raw || 'file';
+  let latin1 = '';
+  let needsRfc5987 = false;
+  for (let i = 0; i < name.length; i += 1) {
+    const code = name.charCodeAt(i);
+    // Header ByteString = Latin-1. Drop CTL (except TAB) and anything > 0xff.
+    if (code > 0xff || code === 0x7f || (code < 0x20 && code !== 0x09)) {
+      latin1 += '_';
+      needsRfc5987 = true;
+    } else {
+      latin1 += name.charAt(i);
+    }
+  }
+  const fallback =
+    latin1.replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'file';
+  const disposition = asAttachment ? 'attachment' : 'inline';
+  let header = `${disposition}; filename="${fallback}"`;
+  if (needsRfc5987) {
+    const encoded = encodeURIComponent(name).replace(
+      /[!'()*]/g,
+      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+    );
+    header += `; filename*=UTF-8''${encoded}`;
+  }
+  return header;
+}
+
 function publicLabels(labelIds, labelById) {
   return (labelIds || [])
     .map((id) => labelById.get(id))
@@ -579,10 +618,7 @@ function createAgentRouter({
       res.setHeader('Content-Type', media.mimeType || 'application/octet-stream');
       res.setHeader(
         'Content-Disposition',
-        (asAttachment ? 'attachment' : 'inline') +
-          '; filename="' +
-          filename.replace(/"/g, '') +
-          '"'
+        buildContentDispositionHeader(filename, asAttachment)
       );
       res.setHeader('Cache-Control', 'private, max-age=3600');
       return res.send(Buffer.from(media.buffer));
@@ -860,4 +896,4 @@ function parseCookie(header) {
   return out;
 }
 
-module.exports = { createAgentRouter };
+module.exports = { createAgentRouter, buildContentDispositionHeader };
