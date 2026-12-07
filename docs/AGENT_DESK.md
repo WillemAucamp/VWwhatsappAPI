@@ -52,7 +52,7 @@ src/agent/routes.js
 
 `GET /health` → `agentDesk` reports `enabled`, `messageStore` (`postgres` vs `file`), `settingsStore` (labels), `shortcutStore`, `inboxList` (`reads-survive-refresh-2026-09-17`), `imageDownload`, and `emergency`. Health does **not** flip when bulk-select ships; detect it on `GET /api/chats` → `inbox: bulk-multiselect-2026-09-18` (live without bulk still returns `reads-survive-refresh-2026-09-17`).
 
-`resolveDeskSettingsBackend` in `src/agent/pg.js`: labels, shortcuts, unread, and **chat meta** **prefer Postgres whenever `DATABASE_URL` is set**, even if `MESSAGE_STORE=file`.
+`resolveDeskSettingsBackend` in `src/agent/pg.js`: labels, shortcuts, unread, and **chat meta** **prefer Postgres whenever `DATABASE_URL` is set**, even if `MESSAGE_STORE=file`. The shared Pool (`getSharedPool`, `max: 5`) has **no** `error` listener on live — an idle pooler drop exits the process (see [OPERATIONS.md](./OPERATIONS.md); PR #110).
 
 ## Staff workflow
 
@@ -188,7 +188,9 @@ Failed Graph download still leaves a `[Image]` / `[Document: …] (media unavail
 
 Inbound types the menu does not handle (`audio`, `video`, `sticker`, `location`, `contacts`, `reaction`, `button`, `system`, …) still get a **desk placeholder** (`[Audio]`, `[Video]`, …) with `skipFsm`. They do **not** enter the menu tree.
 
-Serve bytes: `GET /agent/api/chats/:wa/messages/:id/media` (auth required) — this is the **inbound** store. Images default `Content-Disposition: inline`; `?download=1` (or `?disposition=attachment`) forces a save-as. Non-images always attach. Postgres stores inbound bytes in `chat_messages.media_bytes` so they survive disk wipes. File backend writes `data/media/`.
+Serve bytes: `GET /agent/api/chats/:wa/messages/:id/media` (auth required) — this is the **inbound** store. Images default `Content-Disposition: inline`; `?download=1` (or `?disposition=attachment`) forces a save-as. Non-images always attach. Thread image `<img src>` and the 📎 download link both hit this route. Postgres stores inbound bytes in `chat_messages.media_bytes` so they survive disk wipes. File backend writes `data/media/`.
+
+**Live 500 on Unicode filenames.** The route sets `Content-Disposition` to the stored name. Node `res.setHeader` only accepts Latin-1 ByteString values. Inbound `sanitizeFilename` (`src/agent/inboundMedia.js`) strips `/\\?%*:|"<>` but **keeps** Word/macOS en/em dashes (`Payslip – March.pdf`, `Bank Statement — June.pdf`). `setHeader` throws → **500** (`Invalid character in header content ["Content-Disposition"]`) even though the PDF/bytes are on disk. Accented Latin-1 (`Résumé.pdf`) is fine; anything `> 0xff` is not. The same throw breaks **image preview** when the stored image name has those code points. Open PR #111 (`hunt/critical-2026-12-04`) uses a Latin-1 `filename=` fallback plus RFC 5987 `filename*=UTF-8''…`. Bytes are unchanged. Test: `tests/agent-desk.test.js`.
 
 ## HTTP API (all under `/agent`)
 
@@ -211,7 +213,7 @@ Auth: cookie `agent_desk` (set on `POST /api/login`; value is the password, `Max
 | POST | `/api/chats/:wa/reply-media` | `{ imageBase64, mimeType, caption }` — Graph send; transcript is text-only; same `ok: true` after append failure |
 | POST | `/api/chats/:wa/takeover` | Silent |
 | POST | `/api/chats/:wa/release` | Resume FSM |
-| GET | `/api/chats/:wa/messages/:id/media` | Bytes. `?download=1` → attachment |
+| GET | `/api/chats/:wa/messages/:id/media` | Bytes. `?download=1` → attachment. Live 500 if the stored filename is outside Latin-1 (PR #111) |
 | PUT | `/api/chats/:wa/labels` | `{ labelIds }` — full replace. Postgres DELETE then INSERT, no transaction. Live Assign **Save** takes `:wa` from `state.selected` at click time (PR #107 pins `assignForWa`) |
 | CRUD | `/api/shortcuts`, `/api/labels` | |
 
@@ -253,6 +255,8 @@ Do not set `MESSAGE_STORE=file` on a host that has `DATABASE_URL` unless you int
 | Reply 401 / Graph `#190` | `GET /health` → `webhook.lastSendError`; refresh `WHATSAPP_TOKEN` |
 | Bot keeps talking after staff reply | Session file lost (redeploy / 24h TTL) so `agentTakenOver` was cleared — Take over again |
 | Customer image never appears | Type not in the image/document allow-list (then you should still see `[Audio]` / `[Video]` / …), or Graph download failed after the webhook 200 (`(media unavailable)` — ask them to resend) |
+| Download / preview 500 for a stored PDF or photo | Filename has an en/em dash (or other non-Latin-1). Bytes are in `chat_messages.media_bytes` / `data/media`. Live header throw; PR #111 rewrites `Content-Disposition`. Ask the customer to resend under an ASCII name only if you cannot merge #111. |
+| Inbox / webhook went dark; Render restarted | Live Postgres Pool has no `error` listener. Idle Supabase pooler drop exits Node after webhook 200 — lost in-flight FSM/media, Meta will not retry. [OPERATIONS.md](./OPERATIONS.md). PR #110. |
 | Staff-sent image missing after refresh | Expected on live: `loggingSend` stores `[Image]`/caption only. WhatsApp still delivered it; the desk of record did not keep bytes. |
 | Reply / image went to the wrong number after clicking another chat | Live `sendReply` re-reads `state.selected` inside the `/reply-media` loop; chat clicks are allowed while `state.sending`. Wait for Send to finish before switching. PR #100 pins `wa`; PR #103 also disarms compose. |
 | Reply / Takeover / Release hit the number you just messaged from **+** while still looking at the old chat | Emergency success sets `state.selected` then awaits `loadChats` (often slower than a row click). Composer stays armed on the previous transcript. Wait until the title is `+<that number>`. Closing the modal does not cancel the 20s `/reply`. PR #106 disarms immediately and aborts if selection moves. |

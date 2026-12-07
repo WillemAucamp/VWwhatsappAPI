@@ -138,6 +138,8 @@ Customer images and documents show on the desk when Graph download succeeds; oth
 | Customer vanished after staff deleted the desk chat | Soft-delete hides the inbox row; it does not erase WhatsApp or transcripts. Hold-revive clears `agentTakenOver` and undeletes on the next inbound. [AGENT_DESK.md](./AGENT_DESK.md) |
 | Desk says App-Link sent but they never got the form URL | Live auto-tag substring-matches `send it` (`don't send it` still stamps the label). FSM only sends on an **exact** `FINAL_CONSENT` yes. [AGENT_DESK.md](./AGENT_DESK.md) |
 | Reply / labels hit the wrong number after **Message a number** | Emergency Send selects that WA before chrome updates; Assign **Save** re-reads `state.selected`. [AGENT_DESK.md](./AGENT_DESK.md) |
+| Desk download 500 on `Payslip – March.pdf` / similar | Bytes are stored. Live `Content-Disposition` rejects en/em dashes. PR #111. [AGENT_DESK.md](./AGENT_DESK.md) |
+| Bot restarted itself; last inbound never got a menu | Idle Postgres pool drop with no `error` listener (needs `DATABASE_URL`). After webhook 200 Meta will not retry. PR #110. [OPERATIONS.md](./OPERATIONS.md) |
 | Duplicate row in `data/logs/leads.jsonl` after a deploy | `LEAD_LOGGER=file` appends again if `lastLoggedLeadKey` never landed. [OPERATIONS.md](./OPERATIONS.md) |
 | CRM/Slack never got a handover ping | `AGENT_NOTIFY_WEBHOOK_URL` empty or non-2xx (live does not retry). Unqualified / Send-link / desk takeover do not notify. [OPERATIONS.md](./OPERATIONS.md) |
 | `check:catalog` lists the wrong cars | You left the Melrose `WHATSAPP_CATALOG_ID` / `WHATSAPP_WABA_ID` defaults |

@@ -10,7 +10,7 @@ The agent desk can store WhatsApp transcripts in **Supabase** so history survive
 2. Click the **gear** (Project Settings) → **Database**.
 3. Find **Connection string** → choose **URI**.
 4. Select **Session pooler** if shown (host ends in `pooler.supabase.com`, port **5432**).  
-   Avoid **Transaction** pooler (port **6543**) unless Session is unavailable.
+   Avoid **Transaction** pooler (port **6543**) unless Session is unavailable. The bot uses a long-lived `pg` Pool (`max: 5`); Session is the matching mode. The pooler can still drop idle clients — see Troubleshooting.
 5. Copy the URI. It looks like:
 
    ```text
@@ -67,6 +67,7 @@ Save → **Manual Deploy** (or wait for auto-deploy of this branch).
 |---------|-----|
 | `/health` still says `"file"` | `DATABASE_URL` missing/empty on Render; redeploy after setting it |
 | App crash / DB connection errors | Wrong password, or password not URL-encoded; try Session pooler URI |
+| Render restart; `Unhandled 'error' event`; last WhatsApp replies missing | Live `getSharedPool` has no `pool.on('error')`. Supabase/the session pooler dropping an idle client (pooler restart, failover, `pg_terminate_backend`, NAT) exits Node. Webhook already returned 200, so Meta does not retry — in-flight FSM/transcript/media for that process is gone. Open PR #110 logs `[pg] idle client error (connection dropped)` and recovers on the next query. File-only hosts (`DATABASE_URL` unset) never create the Pool. |
 | Empty agent desk after deploy | Confirm you deployed the branch that includes Postgres transcript support; `/health` → `agentDesk.messageStore` is `"postgres"` |
 | Labels reset to VIP / Follow-up, then to funnel names | First boot of an **unseeded** VIP catalog is supposed to swap once. If staff later delete every cemented label and recreate only VIP / Follow Up / Hot Lead / Complaint, `seedIfNeeded` still treats that as legacy and **wipes assignments**. Mixed catalogs after `labels_seeded` are left alone. |
 | Shortcuts / unread badges reset after deploy | `DATABASE_URL` missing so those stores used JSON files. `/health` → `agentDesk.shortcutStore` and `/agent/api/status` → `chatReadsBackend` should be `"postgres"` |

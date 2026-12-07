@@ -79,6 +79,16 @@ Committing **before** `handleInbound` finishes used to drop the only copy of a m
 
 No `message.id` → process anyway (cannot dedupe). Map is per process: two Render instances can double-handle; this host is assumed single-process.
 
+## Postgres pool (live)
+
+`getSharedPool` (`src/agent/pg.js`) is the one Pool for transcripts, labels, shortcuts, unread, and chat meta (`max: 5`, `connectionTimeoutMillis: 15000`). File-only hosts never create it.
+
+Live does **not** attach `pool.on('error')`. Idle clients emit `error` on the Pool when Supabase/the session pooler, a failover, `pg_terminate_backend`, or NAT drops the socket (a client sitting idle after a desk/webhook query is the usual victim). That is an EventEmitter error on a client that is **not** mid-query. A query `try/catch` does not catch it. **Without a listener Node throws `Unhandled 'error' event` and exits.**
+
+Because `POST /webhook` already returned **200**, Meta will not retry. In-flight FSM replies, desk transcript appends, and Graph media downloads for that process are gone. Render restarts the bot; customers see a gap until the next inbound (which also will not replay the lost wamid).
+
+Open PR #110 (`hunt/critical-2026-12-03`) logs `[pg] idle client error (connection dropped)` and lets pg-pool discard the socket. The next query opens a fresh connection. Test: `tests/pg-pool-idle-error.test.js`.
+
 ## Sessions (`src/session/store.js`)
 
 Default `SESSION_STORE=file` under `data/sessions/{wa}.json`. Atomic write (temp + rename). TTL `SESSION_TTL_MS` (24h).
@@ -211,7 +221,9 @@ Each tick labels sessions that already have inferred funnel tags, then walks `me
 | Release re-asked employment after Main-Menu | `_handleInvalid` sets `interruptedFrom`. `_enterState` only writes that field when `fromInterrupt` is passed — Main-Menu → GREETING (and later funnel steps) never clear it. Desk takeOver/`_rememberResumePoint` prefer the stale bookmark. |
 | Mid-funnel catalog tap / order went to hold | `productRetailerId` is applied **only** when `state.catalogProductList` is true (`STOCKLIST_CAROUSEL`). On employment/license/credit/soft_closed it is invalid input → off-menu → silent hold. The car id is dropped. |
 | Graph sent a reply but desk lost the bubble | `loggingSend` in `src/app.js` swallows `messageStore.append` errors. `/agent` `/reply` and `/reply-media` still return `ok: true` after Graph OK. Check `webhook.transcriptAppendFailures`. |
+| Process died; last WhatsApp replies vanished | Live Postgres Pool has no `error` listener. An idle pooler drop exits Node **after** the webhook 200 — Meta will not retry, Render restarts empty. Check Render logs for `Unhandled 'error' event` / idle client. PR #110 logs and recovers. File-only hosts are not on this path. |
 | Customer photo became `(media unavailable)` forever | Graph download runs after the webhook 200. One 502/timeout writes a text placeholder, drops the Graph media id, and Meta will not retry. Ask the customer to resend. |
+| Desk 500 on a payslip / bank-statement download | Bytes are stored. Live `Content-Disposition` uses the raw filename; Node rejects U+2013/U+2014 (Word/macOS en/em dash). Thread image preview uses the same route. PR #111 rewrites the header (Latin-1 `filename=` + RFC 5987 `filename*`). |
 | Funnel moved but desk missed the inbound line | FSM path appends, then `begin`/`handleInbound`/`commit`, and ignores append failure. Check `webhook.transcriptAppendFailures`. |
 | Duplicate inbound bubbles for one tap | FSM appends **before** `dedupe.begin`. Meta redelivery after `commit` skips the engine but can append again. |
 | Application link sent twice | `joinTextAndLink` skips the URL if copy already contains it |
@@ -222,7 +234,7 @@ Each tick labels sessions that already have inferred funnel tags, then walks `me
 | Interactive tap does nothing | Stale button ids from an older prompt are rejected; webhook must subscribe to **messages** |
 | See our cars missing | Greeting `interactiveOptions` is Qualify Me + I saw a special only. Stocklist state still exists for leftover buttons / later re-enable |
 
-Menu tree: `src/fsm/states.js`. Copy: `src/content/copy.js`. Engine: `src/engine/fsmEngine.js`. Tests: `npm test` (`tests/run.js`). Bulk-select / hold-revive / exact-reopen suites ship with those PRs (`tests/agent-bulk-actions.test.js`, `tests/soft-delete-hold-revive.test.js`, `tests/reopen-keyword-exact.test.js`). File-logger restart upsert: `tests/pending-lead-restart-idempotency.test.js` on PR #104. Desk switch races: `tests/desk-unread.test.js` / `tests/agent-desk.test.js` on PRs #100 / #102 / #103 / #106 / #107 (`testDeskUiDisarmsComposerAfterEmergencySend`, `testDeskUiPinsAssignLabelsDestinationWa`).
+Menu tree: `src/fsm/states.js`. Copy: `src/content/copy.js`. Engine: `src/engine/fsmEngine.js`. Tests: `npm test` (`tests/run.js`). Bulk-select / hold-revive / exact-reopen suites ship with those PRs (`tests/agent-bulk-actions.test.js`, `tests/soft-delete-hold-revive.test.js`, `tests/reopen-keyword-exact.test.js`). File-logger restart upsert: `tests/pending-lead-restart-idempotency.test.js` on PR #104. Desk switch races: `tests/desk-unread.test.js` / `tests/agent-desk.test.js` on PRs #100 / #102 / #103 / #106 / #107 (`testDeskUiDisarmsComposerAfterEmergencySend`, `testDeskUiPinsAssignLabelsDestinationWa`). Idle pool survival: `tests/pg-pool-idle-error.test.js` on PR #110. En-dash media download: `tests/agent-desk.test.js` (`testContentDispositionHeaderSafeForUnicodeFilenames`) on PR #111.
 
 ## Catalog
 
