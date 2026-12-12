@@ -36,6 +36,10 @@ const config = {
     appSecret: process.env.WHATSAPP_APP_SECRET || '',
     apiVersion: process.env.WHATSAPP_API_VERSION || 'v21.0',
     graphBaseUrl: process.env.WHATSAPP_GRAPH_BASE_URL || 'https://graph.facebook.com',
+    // Bound every Graph fetch. FSM/follow-up/send hold the per-WA session lock
+    // for the duration of outbound I/O — an unbounded hang bricks that number
+    // (inbound + desk Release/takeOver queue forever) until process restart.
+    graphTimeoutMs: intEnv('WHATSAPP_GRAPH_TIMEOUT_MS', 30_000),
   },
 
   agent: {
