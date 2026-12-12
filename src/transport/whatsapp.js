@@ -77,9 +77,74 @@ function requireCredentials() {
   return { token, phoneNumberId };
 }
 
+function graphTimeoutMs() {
+  const n = Number(config.whatsapp.graphTimeoutMs);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+}
+
+/**
+ * Ref'd deadline signal. Prefer this over AbortSignal.timeout(): that helper
+ * unrefs its timer, so a stalled Graph fetch can still let the process look
+ * "idle" in tests — and more importantly we want an explicit timer while the
+ * FSM session lock is held.
+ */
+function deadlineSignal(ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort();
+    } catch (_) {
+      // ignore
+    }
+  }, ms);
+  if (typeof timer.unref !== 'function') {
+    // keep ref'd (default) so the in-flight Graph call owns the event loop
+  }
+  const { signal } = controller;
+  const clear = () => clearTimeout(timer);
+  signal.addEventListener('abort', clear, { once: true });
+  // Caller clears on settle via abort or clearDeadline(signal).
+  signal.__graphDeadlineClear = clear;
+  return signal;
+}
+
+/**
+ * fetch() with an AbortSignal deadline. Without this, a stalled Meta socket
+ * holds FSM/follow-up `_withSessionLock` forever — desk Release cannot run.
+ */
+async function graphFetch(url, options = {}) {
+  const ms = graphTimeoutMs();
+  const ownsSignal = !options.signal;
+  const signal = options.signal || deadlineSignal(ms);
+  try {
+    return await fetch(url, { ...options, signal });
+  } catch (err) {
+    const name = err && err.name ? String(err.name) : '';
+    const aborted =
+      name === 'AbortError' ||
+      name === 'TimeoutError' ||
+      (err && err.code === 'ABORT_ERR') ||
+      (signal && signal.aborted);
+    if (aborted) {
+      const timeoutErr = new Error(
+        `WhatsApp Graph request timed out after ${ms}ms`
+      );
+      timeoutErr.code = 'WHATSAPP_GRAPH_TIMEOUT';
+      timeoutErr.status = 504;
+      timeoutErr.cause = err;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (ownsSignal && signal && typeof signal.__graphDeadlineClear === 'function') {
+      signal.__graphDeadlineClear();
+    }
+  }
+}
+
 async function graphPost(graphBody) {
   const { token } = requireCredentials();
-  const res = await fetch(messagesUrl(), {
+  const res = await graphFetch(messagesUrl(), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -311,7 +376,7 @@ async function uploadMedia({ buffer, mimeType, filename } = {}) {
   form.append('type', mime);
   form.append('file', new Blob([bytes], { type: mime }), name);
 
-  const res = await fetch(mediaUrl(), {
+  const res = await graphFetch(mediaUrl(), {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
     body: form,
@@ -494,7 +559,7 @@ async function graphGet(path, fields) {
   const { graphBaseUrl, apiVersion } = config.whatsapp;
   const url = new URL(`${graphBaseUrl}/${apiVersion}/${path}`);
   if (fields) url.searchParams.set('fields', fields);
-  const res = await fetch(url, {
+  const res = await graphFetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = await res.json().catch(() => ({}));
@@ -530,7 +595,7 @@ async function downloadMedia(mediaId) {
     err.response = meta;
     throw err;
   }
-  const res = await fetch(url, {
+  const res = await graphFetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -562,7 +627,7 @@ async function graphPostPath(path, body = null, query = {}) {
     if (value == null) continue;
     url.searchParams.set(key, String(value));
   }
-  const res = await fetch(url, {
+  const res = await graphFetch(url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -785,7 +850,7 @@ async function notifyAgent(event) {
   }
 
   try {
-    const res = await fetch(url, {
+    const res = await graphFetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -813,6 +878,7 @@ module.exports = {
   markMessageRead,
   buildInteractiveGraph,
   joinTextAndLink,
+  graphFetch,
   graphGet,
   graphPostPath,
   getCommerceSettings,

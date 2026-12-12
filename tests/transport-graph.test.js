@@ -282,6 +282,53 @@ async function testLargeImageSendsAsDocument() {
   }
 }
 
+async function testGraphTimeoutConfigHonored() {
+  const snap = {
+    token: config.whatsapp.token,
+    phoneNumberId: config.whatsapp.phoneNumberId,
+    graphTimeoutMs: config.whatsapp.graphTimeoutMs,
+  };
+  config.whatsapp.token = 'test-token';
+  config.whatsapp.phoneNumberId = '123456';
+  config.whatsapp.graphTimeoutMs = 40;
+  const originalFetch = global.fetch;
+  let sawSignal = false;
+  global.fetch = (_url, options = {}) => {
+    sawSignal = Boolean(options.signal);
+    return new Promise((_resolve, reject) => {
+      const signal = options.signal;
+      if (!signal) return;
+      if (signal.aborted) {
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        reject(err);
+        return;
+      }
+      signal.addEventListener(
+        'abort',
+        () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        },
+        { once: true }
+      );
+    });
+  };
+  try {
+    await assert.rejects(
+      () => cloudApiSendMessage('27821234567', { text: 'ping' }),
+      (err) => err && err.code === 'WHATSAPP_GRAPH_TIMEOUT'
+    );
+    assert.ok(sawSignal, 'fetch must receive an AbortSignal deadline');
+    // eslint-disable-next-line no-console
+    console.log('✓ WHATSAPP_GRAPH_TIMEOUT_MS arms ref’d deadline on Graph fetch');
+  } finally {
+    global.fetch = originalFetch;
+    Object.assign(config.whatsapp, snap);
+  }
+}
+
 async function main() {
   await testTemplateGraphBody();
   await testTextViaTemplateNameOnSendMessage();
@@ -291,6 +338,7 @@ async function main() {
   await testTextDoesNotDuplicateLinkAlreadyInBody();
   await testImageUploadThenSend();
   await testLargeImageSendsAsDocument();
+  await testGraphTimeoutConfigHonored();
   // eslint-disable-next-line no-console
   console.log('\ntransport graph tests passed.');
 }
