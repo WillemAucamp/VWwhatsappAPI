@@ -739,8 +739,6 @@ class FsmEngine {
       session.agentTakenOver = true;
     }
 
-    await this._applyDeskLabel(session, state);
-
     const record = buildRecord({
       waNumber: session.waNumber,
       exitReason,
@@ -754,13 +752,17 @@ class FsmEngine {
       },
     });
 
-    // Persist terminal/quiet status WITH pendingLead before logLead.
-    // Soft_closed alone then a failed/crashed pendingLead write left disk in
-    // soft_closed with nothing to flush — the next inbound _restart()s and
-    // the qualification lead is gone forever. Pre-queuing keeps the payload
-    // durable even when logLead (or a later clear-set) fails.
+    // Persist terminal/quiet status WITH pendingLead before logLead AND before
+    // desk label IO. Soft_closed alone then a failed/crashed pendingLead write
+    // left disk in soft_closed with nothing to flush — the next inbound
+    // _restart()s and the qualification lead is gone forever. Pre-queuing keeps
+    // the payload durable even when logLead (or a later clear-set) fails.
+    // Desk label Postgres hangs must not delay this durable write either:
+    // Graph already delivered the terminal body under the session lock.
     session.pendingLead = record;
     await this.sessionStore.set(session.waNumber, session);
+
+    await this._applyDeskLabel(session, state);
 
     try {
       await this._logLeadOnce(record, session);

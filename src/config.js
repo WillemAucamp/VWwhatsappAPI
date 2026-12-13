@@ -71,6 +71,10 @@ const config = {
     sendReadReceipts:
       String(process.env.AGENT_DESK_SEND_READ_RECEIPTS || '').toLowerCase() ===
       'true',
+    // loggingSend awaits transcript append after Graph OK while FSM/follow-up
+    // hold `_withSessionLock`. An unbounded Postgres hang would brick that WA
+    // (Release/takeOver/inbound queue forever) and delay pendingLead persist.
+    transcriptAppendTimeoutMs: intEnv('TRANSCRIPT_APPEND_TIMEOUT_MS', 15_000),
   },
 
 
