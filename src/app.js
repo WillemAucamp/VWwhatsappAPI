@@ -26,6 +26,44 @@ function createApp(overrides = {}) {
   const chatReadStore = overrides.chatReadStore || createChatReadStore();
 
   const baseSend = overrides.sendMessage || sendMessage;
+  const transcriptAppendTimeoutMs =
+    overrides.transcriptAppendTimeoutMs != null
+      ? Number(overrides.transcriptAppendTimeoutMs)
+      : config.agent.transcriptAppendTimeoutMs;
+
+  /**
+   * Await a desk transcript write with a hard deadline. FSM/follow-up hold the
+   * per-WA session lock across sendMessage (loggingSend); an unbounded hang in
+   * messageStore.append would queue Release/takeOver/inbound forever.
+   */
+  async function appendOutboundTranscript(row) {
+    if (!messageStore || typeof messageStore.append !== 'function') return;
+    const timeoutMs = Math.max(1, Number(transcriptAppendTimeoutMs) || 15_000);
+    const appendPromise = Promise.resolve().then(() => messageStore.append(row));
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      // Do not unref: under a hung append this timer is what keeps the event
+      // loop alive long enough to release `_withSessionLock` and continue FSM.
+      timer = setTimeout(() => {
+        const err = new Error(
+          `transcript append timed out after ${timeoutMs}ms`
+        );
+        err.code = 'TRANSCRIPT_APPEND_TIMEOUT';
+        reject(err);
+      }, timeoutMs);
+    });
+    try {
+      await Promise.race([appendPromise, timeoutPromise]);
+    } catch (err) {
+      // Late success/failure must not become an unhandled rejection after we
+      // abandon the wait so the session lock can release.
+      appendPromise.catch(() => {});
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   const loggingSend = async (to, payload = {}) => {
     const result = await baseSend(to, payload);
     if (messageStore) {
@@ -44,7 +82,7 @@ function createApp(overrides = {}) {
         const source =
           (payload.meta && payload.meta.source) ||
           (payload.meta && payload.meta.quiet ? 'bot' : 'bot');
-        await messageStore.append({
+        await appendOutboundTranscript({
           waNumber: to,
           direction: 'out',
           source: source === 'agent' ? 'agent' : 'bot',
