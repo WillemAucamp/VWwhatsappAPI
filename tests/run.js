@@ -13,6 +13,7 @@ const files = [
   'pending-lead-restart-idempotency.test.js',
   'pending-lead-prepersist.test.js',
   'pending-lead-ttl.test.js',
+  'session-listall-ttl-race.test.js',
   'pending-terminal-outbound-ttl.test.js',
   'scheduler-terminal-outbound-retry.test.js',
   'followup-inbound-race.test.js',

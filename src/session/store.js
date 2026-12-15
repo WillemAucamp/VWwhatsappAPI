@@ -85,13 +85,32 @@ class FileSessionStore {
     return path.join(this.dir, `${safe}.json`);
   }
 
+  /**
+   * Unlink only when the on-disk row is still TTL-expired.
+   * Must stay synchronous: `await this.delete()` in get()/listAll() used to
+   * yield to the event loop, so an inbound restart could rewrite the same WA
+   * and then the stale delete wiped the fresh GREETING / mid-funnel session.
+   */
+  _deleteSyncIfExpired(waNumber) {
+    const file = this._file(waNumber);
+    if (!fs.existsSync(file)) return false;
+    try {
+      const latest = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!isSessionExpired(latest)) return false;
+      fs.unlinkSync(file);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async get(waNumber) {
     const file = this._file(waNumber);
     if (!fs.existsSync(file)) return null;
     try {
       const data = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (isSessionExpired(data)) {
-        await this.delete(waNumber);
+        this._deleteSyncIfExpired(waNumber);
         return null;
       }
       return data;
@@ -120,6 +139,10 @@ class FileSessionStore {
   async listAll() {
     const files = fs.readdirSync(this.dir).filter((f) => f.endsWith('.json'));
     const sessions = [];
+    // Keep this loop synchronous (no await). Follow-up / label-backfill /
+    // desk enrichment call listAll while webhooks rewrite sessions; awaiting
+    // delete per expired file opened a window where a post-TTL inbound
+    // restart was unlinked by the stale snapshot.
     for (const file of files) {
       try {
         const data = JSON.parse(
@@ -127,7 +150,7 @@ class FileSessionStore {
         );
         if (!data || !data.waNumber) continue;
         if (isSessionExpired(data)) {
-          await this.delete(data.waNumber);
+          this._deleteSyncIfExpired(data.waNumber);
           continue;
         }
         sessions.push(data);
