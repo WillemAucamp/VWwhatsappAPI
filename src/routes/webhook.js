@@ -250,8 +250,17 @@ function createWebhookRouter({
     const challenge = req.query['hub.challenge'];
     const hubToken = req.query['hub.verify_token'];
 
-    if (mode === 'subscribe' && hubToken === token) {
-      return res.status(200).send(challenge);
+    // Meta echoes hub.challenge as the handshake body. Express res.send(string)
+    // defaults to text/html, so a crafted challenge would execute as XSS on the
+    // bot origin (desk password lives in sessionStorage.agentToken). Always
+    // reply as plain text and refuse non-string challenges (array query abuse).
+    if (
+      mode === 'subscribe' &&
+      hubToken === token &&
+      typeof challenge === 'string'
+    ) {
+      res.set('X-Content-Type-Options', 'nosniff');
+      return res.status(200).type('text/plain').send(challenge);
     }
     return res.sendStatus(403);
   });
