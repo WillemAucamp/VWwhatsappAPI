@@ -220,6 +220,119 @@ async function testWebhookRejectsForgedRequests() {
   }
 }
 
+function getWebhook(port, pathAndQuery) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: pathAndQuery,
+        method: 'GET',
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => {
+          data += c;
+        });
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode,
+            body: data,
+            contentType: res.headers['content-type'] || '',
+            nosniff: res.headers['x-content-type-options'] || '',
+          })
+        );
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function testWebhookVerifyChallengeIsPlainText() {
+  const verifyToken = 'critical-bug-verify-token';
+  const store = new MemorySessionStore();
+  const logger = new CapturingLogger();
+  const engine = new FsmEngine({
+    sessionStore: store,
+    leadLogger: logger,
+    sendMessage: async () => ({ ok: true }),
+    notifyAgent: async () => ({ delivered: false }),
+    options: { stubMarker: true },
+  });
+
+  const snap = {
+    verifyToken: config.whatsapp.verifyToken,
+    appSecret: config.whatsapp.appSecret,
+    nodeEnv: config.nodeEnv,
+  };
+  config.whatsapp.verifyToken = verifyToken;
+  config.whatsapp.appSecret = '';
+  config.nodeEnv = 'development';
+
+  const app = createApp({
+    engine,
+    sessionStore: store,
+    leadLogger: logger,
+  });
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const port = server.address().port;
+
+  try {
+    const xssPayload = '<img src=x onerror=alert(1)>';
+    const ok = await getWebhook(
+      port,
+      '/webhook?hub.mode=subscribe&hub.verify_token=' +
+        encodeURIComponent(verifyToken) +
+        '&hub.challenge=' +
+        encodeURIComponent(xssPayload)
+    );
+    assert.strictEqual(ok.status, 200, 'valid verify handshake must succeed');
+    assert.strictEqual(ok.body, xssPayload, 'challenge must be echoed verbatim');
+    assert.ok(
+      ok.contentType.toLowerCase().startsWith('text/plain'),
+      'challenge must be text/plain, not text/html (got ' + ok.contentType + ')'
+    );
+    assert.strictEqual(
+      ok.nosniff.toLowerCase(),
+      'nosniff',
+      'must set X-Content-Type-Options: nosniff'
+    );
+
+    const wrongToken = await getWebhook(
+      port,
+      '/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=1'
+    );
+    assert.strictEqual(wrongToken.status, 403);
+
+    // Duplicate query keys make Express yield an array — refuse rather than join/send.
+    const arrayChallenge = await getWebhook(
+      port,
+      '/webhook?hub.mode=subscribe&hub.verify_token=' +
+        encodeURIComponent(verifyToken) +
+        '&hub.challenge=1&hub.challenge=%3Cscript%3E'
+    );
+    assert.strictEqual(
+      arrayChallenge.status,
+      403,
+      'non-string challenge must be rejected'
+    );
+
+    // eslint-disable-next-line no-console
+    console.log(
+      '✓ webhook verify challenge is text/plain + nosniff (no reflected XSS)'
+    );
+  } finally {
+    await new Promise((r) => server.close(r));
+    config.whatsapp.verifyToken = snap.verifyToken;
+    config.whatsapp.appSecret = snap.appSecret;
+    config.nodeEnv = snap.nodeEnv;
+  }
+}
+
 async function testConcurrentInboundSerialization() {
   const store = new MemorySessionStore();
   const logger = new CapturingLogger();
@@ -264,6 +377,7 @@ async function main() {
   await testGraphBodyOmitsMediaSlot();
   await testSignatureHelpers();
   await testWebhookRejectsForgedRequests();
+  await testWebhookVerifyChallengeIsPlainText();
   await testConcurrentInboundSerialization();
   // eslint-disable-next-line no-console
   console.log('\nAll critical-bug regression tests passed.');
