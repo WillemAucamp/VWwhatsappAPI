@@ -68,6 +68,9 @@ function createEmptySession(waNumber) {
     selectedProductRetailerId: null,
     selectedCatalogId: null,
     lastBotMessageAt: null,
+    // WhatsApp inbound timestamp (ms) of the last accepted choice answer.
+    // Used to ignore queued duplicate Yes/No tokens on the next gate.
+    lastInboundTimestampMs: null,
     lastFollowUpAt: null,
     followUpCount: 0,
     followUpsExhausted: false,

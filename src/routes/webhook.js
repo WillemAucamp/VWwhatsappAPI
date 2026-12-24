@@ -31,6 +31,25 @@ function verifyWhatsAppSignature(rawBody, signatureHeader, appSecret) {
 }
 
 /**
+ * Meta Cloud API `message.timestamp` is unix seconds (string or number).
+ * @returns {number|null} epoch milliseconds, or null when absent/invalid
+ */
+function inboundTimestampMs(message) {
+  if (!message || message.timestamp == null || message.timestamp === '') {
+    return null;
+  }
+  const sec = Number(message.timestamp);
+  if (!Number.isFinite(sec)) return null;
+  return Math.trunc(sec) * 1000;
+}
+
+function withInboundTimestamp(message, inbound) {
+  if (!inbound) return null;
+  inbound.timestampMs = inboundTimestampMs(message);
+  return inbound;
+}
+
+/**
  * Normalize inbound Cloud API message to text + optional interactive reply id
  * and optional catalog product selection (inquiry / order).
  * Media messages include mediaId / mediaKind and skip FSM by default.
@@ -46,7 +65,7 @@ function extractInboundMessage(message) {
       message.context && message.context.referred_product
         ? message.context.referred_product
         : null;
-    return {
+    return withInboundTimestamp(message, {
       from: message.from,
       text: String(text),
       replyId: null,
@@ -59,7 +78,7 @@ function extractInboundMessage(message) {
           ? String(referred.catalog_id)
           : null,
       mediaKind: null,
-    };
+    });
   }
 
   if (message.type === 'interactive') {
@@ -70,14 +89,14 @@ function extractInboundMessage(message) {
     const replyId = reply.id != null ? String(reply.id) : null;
     const text = reply.title != null ? String(reply.title) : '';
     if (!replyId && !text) return null;
-    return {
+    return withInboundTimestamp(message, {
       from: message.from,
       text,
       replyId,
       productRetailerId: null,
       catalogId: null,
       mediaKind: null,
-    };
+    });
   }
 
   // Cart / order from catalog (customer added products and sent order).
@@ -86,7 +105,7 @@ function extractInboundMessage(message) {
     const items = Array.isArray(order.product_items) ? order.product_items : [];
     const first = items.find((item) => item && item.product_retailer_id);
     if (!first) return null;
-    return {
+    return withInboundTimestamp(message, {
       from: message.from,
       text: order.text != null ? String(order.text) : '',
       replyId: null,
@@ -94,13 +113,13 @@ function extractInboundMessage(message) {
       catalogId:
         order.catalog_id != null ? String(order.catalog_id) : null,
       mediaKind: null,
-    };
+    });
   }
 
   if (message.type === 'image') {
     const image = message.image || {};
     if (!image.id) return null;
-    return {
+    return withInboundTimestamp(message, {
       from: message.from,
       text: image.caption != null ? String(image.caption) : '',
       replyId: null,
@@ -111,13 +130,13 @@ function extractInboundMessage(message) {
       mimeType: image.mime_type || null,
       filename: null,
       sha256: image.sha256 || null,
-    };
+    });
   }
 
   if (message.type === 'document') {
     const doc = message.document || {};
     if (!doc.id) return null;
-    return {
+    return withInboundTimestamp(message, {
       from: message.from,
       text: doc.caption != null ? String(doc.caption) : '',
       replyId: null,
@@ -128,10 +147,10 @@ function extractInboundMessage(message) {
       mimeType: doc.mime_type || null,
       filename: doc.filename || null,
       sha256: doc.sha256 || null,
-    };
+    });
   }
 
-  return fallbackInbound(message);
+  return withInboundTimestamp(message, fallbackInbound(message));
 }
 
 function fallbackInbound(message) {
@@ -382,6 +401,7 @@ function createWebhookRouter({
                 replyId: inbound.replyId,
                 productRetailerId: inbound.productRetailerId,
                 catalogId: inbound.catalogId,
+                timestampMs: inbound.timestampMs,
               });
               diagnostics.recordHandled();
               dedupe.commit(message.id);
