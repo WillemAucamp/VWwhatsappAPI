@@ -258,6 +258,176 @@ async function testConcurrentInboundSerialization() {
   console.log('✓ concurrent inbound messages serialize per WhatsApp number');
 }
 
+/**
+ * Queued / double-sent free-text "yes" on EMPLOYED_INCOME_CHECK must not
+ * also satisfy LICENSE_CHECK (shared optionLabels). WhatsApp timestamps bind
+ * each answer to the prompt that was showing when the customer sent it.
+ */
+async function testDoubleYesMustNotSkipLicenseCheck() {
+  const store = new MemorySessionStore();
+  const logger = new CapturingLogger();
+  const engine = new FsmEngine({
+    sessionStore: store,
+    leadLogger: logger,
+    sendMessage: async () => ({ ok: true }),
+    notifyAgent: async () => ({ delivered: true }),
+    options: { stubMarker: true },
+  });
+
+  const wa = '27823334444';
+  await engine.handleInbound(wa, 'hi');
+  await engine.handleInbound(wa, 'qualify me');
+
+  let session = await store.get(wa);
+  assert.strictEqual(session.currentState, 'EMPLOYED_INCOME_CHECK');
+
+  // WhatsApp second-granularity timestamp at/after the employed prompt.
+  const employedAnswerTs = Math.floor(session.lastBotMessageAt / 1000) * 1000;
+  await engine.handleInbound(wa, 'yes', { timestampMs: employedAnswerTs });
+  session = await store.get(wa);
+  assert.strictEqual(session.currentState, 'LICENSE_CHECK');
+  assert.strictEqual(session.lastInboundTimestampMs, employedAnswerTs);
+
+  // Same-second duplicate "yes" from a double-send / batch — must stay on
+  // LICENSE_CHECK, not skip to CREDIT_CHECK.
+  const stale = await engine.handleInbound(wa, 'yes', {
+    timestampMs: employedAnswerTs,
+  });
+  assert.strictEqual(stale.staleInbound, true);
+  session = await store.get(wa);
+  assert.strictEqual(
+    session.currentState,
+    'LICENSE_CHECK',
+    'queued second yes must not skip LICENSE_CHECK'
+  );
+  assert.ok(
+    !session.path.includes('CREDIT_CHECK'),
+    'CREDIT_CHECK must not appear after stale yes'
+  );
+
+  // A later yes, after the customer could see the licence prompt, still works.
+  const licenseAnswerTs = employedAnswerTs + 2000;
+  await engine.handleInbound(wa, 'yes', { timestampMs: licenseAnswerTs });
+  session = await store.get(wa);
+  assert.strictEqual(session.currentState, 'CREDIT_CHECK');
+
+  // eslint-disable-next-line no-console
+  console.log('✓ double free-text yes cannot skip LICENSE_CHECK');
+}
+
+async function testWebhookBatchDoubleYesStaysOnLicense() {
+  const {
+    createWebhookRouter,
+    extractInboundMessage,
+  } = require('../src/routes/webhook');
+  const express = require('express');
+
+  const inbound = extractInboundMessage({
+    from: '27825556666',
+    id: 'wamid.a',
+    timestamp: '1700000100',
+    type: 'text',
+    text: { body: 'yes' },
+  });
+  assert.strictEqual(inbound.timestampMs, 1700000100 * 1000);
+
+  const store = new MemorySessionStore();
+  const logger = new CapturingLogger();
+  const engine = new FsmEngine({
+    sessionStore: store,
+    leadLogger: logger,
+    sendMessage: async () => ({ ok: true }),
+    notifyAgent: async () => ({ delivered: true }),
+    options: { stubMarker: true },
+  });
+
+  const wa = '27825556666';
+  await engine.handleInbound(wa, 'hi');
+  await engine.handleInbound(wa, 'qualify me');
+  let session = await store.get(wa);
+  assert.strictEqual(session.currentState, 'EMPLOYED_INCOME_CHECK');
+
+  const answerSec = Math.floor(session.lastBotMessageAt / 1000);
+
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+  app.use(
+    '/webhook',
+    createWebhookRouter({
+      engine,
+      verifyToken: 'test-verify',
+      requireSignature: false,
+    })
+  );
+  const server = http.createServer(app);
+  await new Promise((r) => server.listen(0, r));
+  const { port } = server.address();
+
+  try {
+    const body = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    from: wa,
+                    id: 'wamid.yes1',
+                    timestamp: String(answerSec),
+                    type: 'text',
+                    text: { body: 'yes' },
+                  },
+                  {
+                    from: wa,
+                    id: 'wamid.yes2',
+                    timestamp: String(answerSec),
+                    type: 'text',
+                    text: { body: 'yes' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/webhook',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        },
+        (response) => {
+          response.resume();
+          response.on('end', () => resolve(response));
+        }
+      );
+      req.on('error', reject);
+      req.write(JSON.stringify(body));
+      req.end();
+    });
+    assert.strictEqual(res.statusCode, 200);
+    await new Promise((r) => setTimeout(r, 80));
+
+    session = await store.get(wa);
+    assert.strictEqual(
+      session.currentState,
+      'LICENSE_CHECK',
+      'one webhook batch with two yes texts must stop on LICENSE_CHECK'
+    );
+    assert.ok(!session.path.includes('CREDIT_CHECK'));
+    // eslint-disable-next-line no-console
+    console.log('✓ webhook batch double yes stays on LICENSE_CHECK');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+}
+
 async function main() {
   // eslint-disable-next-line no-console
   console.log('Running critical-bug regression tests…\n');
@@ -265,6 +435,8 @@ async function main() {
   await testSignatureHelpers();
   await testWebhookRejectsForgedRequests();
   await testConcurrentInboundSerialization();
+  await testDoubleYesMustNotSkipLicenseCheck();
+  await testWebhookBatchDoubleYesStaysOnLicense();
   // eslint-disable-next-line no-console
   console.log('\nAll critical-bug regression tests passed.');
 }

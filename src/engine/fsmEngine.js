@@ -95,6 +95,49 @@ function resolveOptionKey(state, normalized, replyId) {
 }
 
 /**
+ * True when an inbound choice answer predates the current prompt, or is not
+ * newer than the inbound that produced this prompt (queued double-send /
+ * same-second Meta batch of shared Yes/No tokens across consecutive gates).
+ * Missing timestamps keep legacy behaviour (tests / non-webhook callers).
+ * @param {number|null|undefined} timestampMs WhatsApp message time in ms
+ * @param {number|null|undefined} lastBotMessageAt when this prompt was shown
+ * @param {number|null|undefined} lastInboundTimestampMs prior accepted inbound
+ */
+function isStaleChoiceAnswer(
+  timestampMs,
+  lastBotMessageAt,
+  lastInboundTimestampMs
+) {
+  if (timestampMs == null || !Number.isFinite(Number(timestampMs))) {
+    return false;
+  }
+  const ts = Number(timestampMs);
+  if (
+    lastBotMessageAt != null &&
+    Number.isFinite(Number(lastBotMessageAt)) &&
+    ts + 999 < Number(lastBotMessageAt)
+  ) {
+    return true;
+  }
+  if (
+    lastInboundTimestampMs != null &&
+    Number.isFinite(Number(lastInboundTimestampMs)) &&
+    ts <= Number(lastInboundTimestampMs)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseInboundTimestampMs(extras) {
+  if (!extras || extras.timestampMs == null || extras.timestampMs === '') {
+    return null;
+  }
+  const ts = Number(extras.timestampMs);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+/**
  * If the inbound matches a main-menu (GREETING) option — e.g. customer tapped
  * Qualify Me on an older greeting after a redeploy wiped the session — return
  * the destination state id. Otherwise null.
@@ -924,7 +967,19 @@ class FsmEngine {
     session.agentTakenOver = false;
     session.selectedProductRetailerId = null;
     session.selectedCatalogId = null;
+    session.lastInboundTimestampMs = null;
     this._clearFollowUp(session);
+  }
+
+  /**
+   * Re-show the current choice prompt when a queued/stale inbound would
+   * otherwise consume shared Yes/No tokens on the wrong gate.
+   */
+  async _repromptChoice(session, state) {
+    await this._send(session.waNumber, state.promptKey, state);
+    this._armWaitingFollowUp(session);
+    await this.sessionStore.set(session.waNumber, session);
+    return { session, state, staleInbound: true };
   }
 
   /**
@@ -1226,6 +1281,30 @@ class FsmEngine {
       return this._enterState(session, nextId);
     }
 
+    const timestampMs = parseInboundTimestampMs(extras);
+    const replyIdValidForState =
+      replyId != null &&
+      replyId !== '' &&
+      state.options &&
+      Object.prototype.hasOwnProperty.call(state.options, replyId);
+
+    // Free-text / title matches on consecutive Yes|No gates share tokens
+    // (`yes`/`y`/`1`). A second inbound that was typed before this prompt
+    // (or not newer than the answer that opened it) must not skip the gate.
+    // Valid interactive reply ids for *this* state still win.
+    if (
+      !replyIdValidForState &&
+      state.options &&
+      Object.keys(state.options).length > 0 &&
+      isStaleChoiceAnswer(
+        timestampMs,
+        session.lastBotMessageAt,
+        session.lastInboundTimestampMs
+      )
+    ) {
+      return this._repromptChoice(session, state);
+    }
+
     const optionKey = resolveOptionKey(state, normalized, replyId);
     if (!optionKey) {
       // Info states with a fixed next: allow any non-help tap/text to continue
@@ -1245,6 +1324,9 @@ class FsmEngine {
       return this._handleInvalid(session, state);
     }
 
+    if (timestampMs != null) {
+      session.lastInboundTimestampMs = timestampMs;
+    }
     return this._enterState(session, nextId);
   }
 }
@@ -1256,4 +1338,5 @@ module.exports = {
   matchOption,
   resolveOptionKey,
   resolveGreetingDestination,
+  isStaleChoiceAnswer,
 };
