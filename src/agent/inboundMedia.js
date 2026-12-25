@@ -31,6 +31,33 @@ function normalizeMime(mimeType) {
   return mime;
 }
 
+/**
+ * True when mime is in the inbound allowlist for the given media kind.
+ * Size is not checked here — callers still run assertInboundMedia on the chosen mime.
+ */
+function isAllowedInboundMime(kind, mimeType) {
+  const mime = normalizeMime(mimeType);
+  if (!mime) return false;
+  const mediaKind = kind === 'document' ? 'document' : 'image';
+  if (mediaKind === 'image') return IMAGE_MIME_TYPES.has(mime);
+  return DOCUMENT_MIME_TYPES.has(mime) || IMAGE_MIME_TYPES.has(mime);
+}
+
+/**
+ * Pick a MIME for inbound bytes. Meta often labels real PDFs/DOCX/JPEGs as
+ * application/octet-stream (or DOCX as application/zip) on the webhook while
+ * Graph download returns the real type. Prefer an allowlisted webhook MIME when
+ * present; otherwise fall back to the Graph download MIME so staff still get
+ * the file after the early webhook 200.
+ */
+function resolveInboundMime(kind, webhookMime, graphMime) {
+  const webhook = normalizeMime(webhookMime);
+  const graph = normalizeMime(graphMime);
+  if (isAllowedInboundMime(kind, webhook)) return webhook;
+  if (isAllowedInboundMime(kind, graph)) return graph;
+  return graph || webhook || '';
+}
+
 function extensionForMime(mimeType) {
   const mime = normalizeMime(mimeType);
   switch (mime) {
@@ -115,6 +142,8 @@ module.exports = {
   MAX_IMAGE_BYTES,
   MAX_DOCUMENT_BYTES,
   normalizeMime,
+  isAllowedInboundMime,
+  resolveInboundMime,
   extensionForMime,
   sanitizeFilename,
   assertInboundMedia,
