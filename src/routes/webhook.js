@@ -10,7 +10,7 @@ const {
   assertInboundMedia,
   sanitizeFilename,
   placeholderText,
-  normalizeMime,
+  resolveInboundMime,
 } = require('../agent/inboundMedia');
 
 /**
@@ -193,7 +193,14 @@ async function persistDeskRow(messageStore, row) {
 
 async function persistInboundMedia(inbound, messageStore, downloadFn) {
   const downloaded = await downloadFn(inbound.mediaId);
-  const mimeType = normalizeMime(inbound.mimeType || downloaded.mimeType);
+  // Prefer allowlisted Graph MIME when the webhook type is generic
+  // (application/octet-stream / application/zip) so bytes already downloaded
+  // are not discarded after the early 200.
+  const mimeType = resolveInboundMime(
+    inbound.mediaKind,
+    inbound.mimeType,
+    downloaded.mimeType
+  );
   const checked = assertInboundMedia({
     kind: inbound.mediaKind,
     mimeType,

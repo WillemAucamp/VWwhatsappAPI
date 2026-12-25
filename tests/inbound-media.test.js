@@ -9,9 +9,14 @@ const express = require('express');
 const {
   extractInboundMessage,
   createWebhookRouter,
+  persistInboundMedia,
 } = require('../src/routes/webhook');
 const { createInboundDedupe } = require('../src/webhook/inboundDedupe');
 const { createMessageStore } = require('../src/agent/messageStore');
+const {
+  resolveInboundMime,
+  isAllowedInboundMime,
+} = require('../src/agent/inboundMedia');
 const { MemorySessionStore } = require('../src/session/store');
 
 function listen(app) {
@@ -338,8 +343,155 @@ async function testFailedPlaceholderPersistAllowsMetaRetry() {
   }
 }
 
+function testResolveInboundMimePrefersGraphWhenWebhookGeneric() {
+  assert.strictEqual(
+    resolveInboundMime('document', 'application/octet-stream', 'application/pdf'),
+    'application/pdf'
+  );
+  assert.strictEqual(
+    resolveInboundMime(
+      'document',
+      'application/zip',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ),
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  );
+  assert.strictEqual(
+    resolveInboundMime('image', 'application/octet-stream', 'image/jpeg'),
+    'image/jpeg'
+  );
+  // Allowlisted webhook MIME still wins.
+  assert.strictEqual(
+    resolveInboundMime('document', 'application/pdf', 'application/octet-stream'),
+    'application/pdf'
+  );
+  assert.strictEqual(isAllowedInboundMime('document', 'application/octet-stream'), false);
+  assert.strictEqual(isAllowedInboundMime('document', 'application/pdf'), true);
+  // eslint-disable-next-line no-console
+  console.log('✓ resolveInboundMime falls back to Graph when webhook MIME is generic');
+}
+
+async function testPersistUsesGraphMimeWhenWebhookOctetStream() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inbound-mime-'));
+  const messageStore = createMessageStore(dir);
+  const pdf = Buffer.from('%PDF-1.4 payslip bytes');
+  const inbound = extractInboundMessage({
+    from: '27829990021',
+    type: 'document',
+    document: {
+      id: 'mid.pdf.generic',
+      mime_type: 'application/octet-stream',
+      filename: 'Payslip.pdf',
+    },
+  });
+  inbound.wamid = 'wamid.pdf.generic';
+  try {
+    await persistInboundMedia(inbound, messageStore, async () => ({
+      buffer: pdf,
+      mimeType: 'application/pdf',
+    }));
+    const messages = await messageStore.listMessages('27829990021');
+    assert.strictEqual(messages.length, 1);
+    assert.strictEqual(messages[0].hasMedia, true);
+    assert.strictEqual(messages[0].mediaMime, 'application/pdf');
+    assert.strictEqual(messages[0].mediaByteLength, pdf.length);
+    assert.ok(!String(messages[0].text).includes('media unavailable'));
+    const media = await messageStore.readMedia('27829990021', messages[0].id);
+    assert.ok(media);
+    assert.strictEqual(media.buffer.length, pdf.length);
+
+    // Image labeled as octet-stream on the webhook must also keep bytes.
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const imageInbound = extractInboundMessage({
+      from: '27829990022',
+      type: 'image',
+      image: { id: 'mid.img.generic', mime_type: 'application/octet-stream' },
+    });
+    await persistInboundMedia(imageInbound, messageStore, async () => ({
+      buffer: jpeg,
+      mimeType: 'image/jpeg',
+    }));
+    const images = await messageStore.listMessages('27829990022');
+    assert.strictEqual(images[0].hasMedia, true);
+    assert.strictEqual(images[0].mediaMime, 'image/jpeg');
+    // eslint-disable-next-line no-console
+    console.log('✓ persistInboundMedia keeps bytes when webhook MIME is application/octet-stream');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function testWebhookE2EGenericMimeStoresDocument() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inbound-generic-e2e-'));
+  const messageStore = createMessageStore(dir);
+  const pdf = Buffer.from('%PDF-1.4 license scan');
+  const app = express();
+  app.use(express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = Buffer.from(buf);
+    },
+  }));
+  app.use(
+    '/webhook',
+    createWebhookRouter({
+      engine: { handleInbound: async () => {} },
+      requireSignature: false,
+      inboundDedupe: createInboundDedupe(),
+      messageStore,
+      downloadMediaFn: async () => ({
+        buffer: pdf,
+        mimeType: 'application/pdf',
+        fileSize: pdf.length,
+      }),
+    })
+  );
+  const { server, port } = await listen(app);
+  try {
+    const res = await postJson(port, '/webhook', {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.doc.octet',
+                    from: '27829990023',
+                    type: 'document',
+                    document: {
+                      id: 'mid.doc.octet',
+                      mime_type: 'application/octet-stream',
+                      filename: 'license.pdf',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    assert.strictEqual(res.status, 200);
+    await new Promise((r) => setTimeout(r, 50));
+    const messages = await messageStore.listMessages('27829990023');
+    assert.strictEqual(messages.length, 1);
+    assert.strictEqual(messages[0].hasMedia, true);
+    assert.strictEqual(messages[0].mediaMime, 'application/pdf');
+    assert.ok(!String(messages[0].text).includes('media unavailable'));
+    // eslint-disable-next-line no-console
+    console.log('✓ webhook e2e stores PDF when Meta labels it application/octet-stream');
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testExtractImageAndDocument();
+  testResolveInboundMimePrefersGraphWhenWebhookGeneric();
+  await testPersistUsesGraphMimeWhenWebhookOctetStream();
+  await testWebhookE2EGenericMimeStoresDocument();
   await testWebhookStoresMediaAndSkipsFsm();
   await testWebhookStoresAudioWithoutFsm();
   await testPersistRetriesWithoutExtras();
