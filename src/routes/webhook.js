@@ -64,6 +64,33 @@ function extractInboundMessage(message) {
 
   if (message.type === 'interactive') {
     const interactive = message.interactive || {};
+    // Customer shared a single catalog product (View catalog / product card).
+    // Meta docs: interactive.type === "product" with product.retailer_id.
+    // Without this branch extract returns null after the early webhook 200,
+    // so the share is never desk-logged and STOCKLIST never advances.
+    if (interactive.type === 'product') {
+      const product = interactive.product || {};
+      const retailerId =
+        product.retailer_id != null && String(product.retailer_id) !== ''
+          ? String(product.retailer_id)
+          : null;
+      if (!retailerId) return null;
+      const title =
+        product.title != null && String(product.title).trim() !== ''
+          ? String(product.title).trim()
+          : retailerId;
+      return {
+        from: message.from,
+        text: title,
+        replyId: null,
+        productRetailerId: retailerId,
+        catalogId:
+          product.catalog_id != null && String(product.catalog_id) !== ''
+            ? String(product.catalog_id)
+            : null,
+        mediaKind: null,
+      };
+    }
     const reply =
       interactive.button_reply || interactive.list_reply || null;
     if (!reply) return null;

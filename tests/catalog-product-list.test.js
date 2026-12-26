@@ -132,6 +132,36 @@ function testExtractOrder() {
   console.log('✓ webhook extracts order product selection');
 }
 
+function testExtractProductShareInteractive() {
+  const inbound = extractInboundMessage({
+    from: '27821111111',
+    type: 'interactive',
+    interactive: {
+      type: 'product',
+      product: {
+        retailer_id: 'polo-2022',
+        title: 'Polo 2022',
+        catalog_id: '1067415159340072',
+      },
+    },
+  });
+  assert.ok(inbound, 'product share must not be dropped');
+  assert.strictEqual(inbound.productRetailerId, 'polo-2022');
+  assert.strictEqual(inbound.catalogId, '1067415159340072');
+  assert.strictEqual(inbound.text, 'Polo 2022');
+  assert.strictEqual(inbound.replyId, null);
+
+  const noId = extractInboundMessage({
+    from: '27821111111',
+    type: 'interactive',
+    interactive: { type: 'product', product: { title: 'No id' } },
+  });
+  assert.strictEqual(noId, null);
+
+  // eslint-disable-next-line no-console
+  console.log('✓ webhook extracts interactive product share');
+}
+
 async function testListProductsForProductList() {
   const snap = { ...config.whatsapp };
   config.whatsapp.token = 'test-token';
@@ -488,14 +518,88 @@ async function testCatalogLinkWhenInteractiveCatalogFails() {
   }
 }
 
+async function testInteractiveProductShareAdvancesFromStocklist() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vw-product-share-'));
+  const snap = { ...config.whatsapp };
+  config.whatsapp.token = 'test-token';
+  config.whatsapp.phoneNumberId = '123456';
+  config.whatsapp.catalogId = '1067415159340072';
+
+  const sent = [];
+  const originalFetch = global.fetch;
+  const transport = require('../src/transport/whatsapp');
+  const originalPrepare = transport.prepareCatalogForMessaging;
+  transport.prepareCatalogForMessaging = async () => ({
+    link: { linked: true, already: true, catalogs: [{ id: '1067415159340072' }] },
+    commerce: { is_catalog_visible: true, is_cart_enabled: false, linked: true },
+  });
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ messages: [{ id: 'wamid.test' }] }),
+  });
+
+  try {
+    const store = new FileSessionStore(dir);
+    const engine = new FsmEngine({
+      sessionStore: store,
+      leadLogger: createLeadLogger('console'),
+      sendMessage: async (to, payload) => {
+        sent.push({ to, payload });
+        return { messages: [{ id: `wamid.${sent.length}` }] };
+      },
+    });
+
+    await engine.handleInbound('27829990011', 'hi');
+    await engine.handleInbound('27829990011', 'See our cars', {
+      replyId: 'see_cars',
+    });
+    const onStock = await store.get('27829990011');
+    assert.strictEqual(onStock.currentState, 'STOCKLIST_CAROUSEL');
+
+    // Meta webhook shape when the customer shares a catalog product card.
+    const inbound = extractInboundMessage({
+      from: '27829990011',
+      type: 'interactive',
+      interactive: {
+        type: 'product',
+        product: {
+          retailer_id: 'polo-2022',
+          title: 'Polo 2022',
+        },
+      },
+    });
+    assert.ok(inbound, 'interactive product must extract');
+    await engine.handleInbound(inbound.from, inbound.text, {
+      replyId: inbound.replyId,
+      productRetailerId: inbound.productRetailerId,
+      catalogId: inbound.catalogId,
+    });
+
+    const session = await store.get('27829990011');
+    assert.strictEqual(session.currentState, 'EMPLOYED_INCOME_CHECK');
+    assert.strictEqual(session.selectedProductRetailerId, 'polo-2022');
+    assert.strictEqual(session.selectedCatalogId, '1067415159340072');
+    // eslint-disable-next-line no-console
+    console.log('✓ interactive product share on STOCKLIST → qualify');
+  } finally {
+    global.fetch = originalFetch;
+    transport.prepareCatalogForMessaging = originalPrepare;
+    restoreWhatsapp(snap);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testProductListGraphBody();
   await testCatalogMessageGraphBody();
   testBuildProductListInteractive();
   testExtractProductInquiry();
   testExtractOrder();
+  testExtractProductShareInteractive();
   await testListProductsForProductList();
   await testSeeCarsSendsProductListAndSelectionAdvances();
+  await testInteractiveProductShareAdvancesFromStocklist();
   await testCatalogMessageFallbackWhenProductReadDenied();
   await testEmptyCatalogUsesCatalogMessage();
   await testCatalogLinkWhenInteractiveCatalogFails();
