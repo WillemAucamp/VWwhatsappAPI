@@ -488,6 +488,48 @@ async function testCatalogLinkWhenInteractiveCatalogFails() {
   }
 }
 
+/**
+ * stocklist_body tells customers to free-text about a car after browsing.
+ * That must advance to qualify (any_car), not OFF_MENU → false HUMAN_HANDOVER.
+ */
+async function testStocklistFreeTextCarInterestAdvancesToQualify() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vw-stock-freetext-'));
+  const store = new FileSessionStore(dir);
+  const engine = new FsmEngine({
+    sessionStore: store,
+    leadLogger: createLeadLogger('console'),
+    sendMessage: async () => ({ messages: [{ id: 'wamid.ft' }] }),
+  });
+
+  try {
+    const wa = '27829990055';
+    await engine.handleInbound(wa, 'hi');
+    await engine.handleInbound(wa, 'stock');
+    let session = await store.get(wa);
+    assert.strictEqual(session.currentState, 'STOCKLIST_CAROUSEL');
+
+    // Pre-fix: this free-text went OFF_MENU_RECOVERY; a second try falsely
+    // HUMAN_HANDOVER + quiet agentTakenOver. Copy asked for this message.
+    await engine.handleInbound(wa, 'I like the Polo');
+    session = await store.get(wa);
+    assert.strictEqual(
+      session.currentState,
+      'EMPLOYED_INCOME_CHECK',
+      'free-text car interest on stock browse must continue finance check'
+    );
+    assert.strictEqual(session.status, 'active');
+    assert.ok(
+      !session.agentTakenOver,
+      'must not false-handover into silent agent hold'
+    );
+
+    // eslint-disable-next-line no-console
+    console.log('✓ STOCKLIST free-text car interest → qualify (not false handover)');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testProductListGraphBody();
   await testCatalogMessageGraphBody();
@@ -499,6 +541,7 @@ async function main() {
   await testCatalogMessageFallbackWhenProductReadDenied();
   await testEmptyCatalogUsesCatalogMessage();
   await testCatalogLinkWhenInteractiveCatalogFails();
+  await testStocklistFreeTextCarInterestAdvancesToQualify();
   // eslint-disable-next-line no-console
   console.log('\ncatalog product list tests passed.');
 }

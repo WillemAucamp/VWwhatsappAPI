@@ -1228,6 +1228,20 @@ class FsmEngine {
 
     const optionKey = resolveOptionKey(state, normalized, replyId);
     if (!optionKey) {
+      // Stock browse copy tells customers to "message us about the one you
+      // like so we can continue with a quick finance check." Free-text there
+      // is intentional interest — treat it as any_car. Otherwise the first
+      // miss goes OFF_MENU and a second try falsely HUMAN_HANDOVER + quiet
+      // agentTakenOver hold (no qualify, silent until staff Release).
+      if (
+        state.catalogProductList &&
+        state.options &&
+        state.options.any_car &&
+        normalized &&
+        !replyId
+      ) {
+        return this._enterState(session, state.options.any_car);
+      }
       // Info states with a fixed next: allow any non-help tap/text to continue
       // only when there are no options defined.
       if (
