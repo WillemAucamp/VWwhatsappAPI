@@ -53,13 +53,60 @@ function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Soften punctuation the same way help/reopen keyword matching does, so
+ * free-text answers like "Yes!" / "yes." still compare as the intended label.
+ */
+function softenForMatch(text) {
+  return String(text || '')
+    .replace(/[^a-z0-9\s]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Trailing filler customers append after a clear Yes/No/Good answer.
+ * Kept closed so "yes later" / "yes yesterday" cannot false-match.
+ */
+const TRAILING_POLITENESS = new Set([
+  'please',
+  'thanks',
+  'thank',
+  'thx',
+  'ty',
+  'you', // "thank you"
+  'sir',
+  'maam',
+  'madam',
+]);
+
+/**
+ * Exact label match, or label as a whole-phrase prefix whose remainder is only
+ * trailing politeness ("yes please", "good thanks", "yes, thank you").
+ */
+function optionLabelMatches(label, normalized) {
+  const softLabel = softenForMatch(normalizeInput(label));
+  const softInput = softenForMatch(normalized);
+  if (!softLabel || !softInput) return false;
+  if (softLabel === softInput) return true;
+  if (!softInput.startsWith(softLabel)) return false;
+  // Whole-phrase boundary: reject "yes" matching "yesterday".
+  if (softInput.length > softLabel.length && softInput[softLabel.length] !== ' ') {
+    return false;
+  }
+  const rest = softInput.slice(softLabel.length).trim();
+  if (!rest) return true;
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  return tokens.length > 0 && tokens.every((t) => TRAILING_POLITENESS.has(t));
+}
+
 function matchOption(state, normalized) {
   if (!state || !normalized) return null;
 
-  // Exact match on optionTitles (button / list labels customers tap or type).
+  // Exact (or polite/punctuated) match on optionTitles.
   if (state.optionTitles) {
     for (const [optionKey, title] of Object.entries(state.optionTitles)) {
-      if (normalizeInput(title) === normalized) return optionKey;
+      if (optionLabelMatches(title, normalized)) return optionKey;
     }
   }
 
@@ -67,7 +114,7 @@ function matchOption(state, normalized) {
   for (const [optionKey, labels] of Object.entries(state.optionLabels)) {
     const list = Array.isArray(labels) ? labels : [labels];
     for (const label of list) {
-      if (normalizeInput(label) === normalized) {
+      if (optionLabelMatches(label, normalized)) {
         return optionKey;
       }
     }
