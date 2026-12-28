@@ -23,12 +23,16 @@ Open [Meta for Developers](https://developers.facebook.com/) → your app → **
 | `WHATSAPP_PHONE_NUMBER_ID` | Phone number ID (not the digits clients dial) |
 | `WHATSAPP_WABA_ID` | WhatsApp Business Account ID (optional, used by `check-meta`) |
 | `WHATSAPP_CATALOG_ID` | Meta Commerce catalog ID linked to this WABA — powers **See our cars** product list |
-| `WHATSAPP_VERIFY_TOKEN` | Any long random string **you** invent — you paste the same value into Meta |
+| `WHATSAPP_VERIFY_TOKEN` | Any long random string **you** invent — you paste the same value into Meta. Do **not** leave the config default `change-me-verify-token` on a public host (see Troubleshooting) |
 | `WHATSAPP_APP_SECRET` | App Dashboard → Settings → Basic → App Secret |
 | `PUBLIC_BASE_URL` | Public origin of this process, no trailing slash, e.g. `https://abc.ngrok-free.app` |
 | `APPLICATION_LINK` | URL sent after a successful qualify |
 | `STOCK_LINK` | Fallback URL if the catalog is empty or product_list send fails |
+| `AGENT_NOTIFY_WEBHOOK_URL` | Optional. POST JSON on human handover (and exhausted follow-ups if enabled). See [OPERATIONS.md](./OPERATIONS.md) |
+| `AGENT_HANDOVER_NUMBER` | Optional. Copied onto that JSON only — the bot does not WhatsApp it |
 | `NODE_ENV` | `production` on a real host (forces webhook HMAC) |
+
+`WHATSAPP_WABA_ID` and `WHATSAPP_CATALOG_ID` in `.env.example` / `src/config.js` default to the **Melrose** WABA and catalog. Override both if this process is not Melrose, or boot will link the wrong catalog.
 
 ```bash
 cp .env.example .env
@@ -72,7 +76,7 @@ Developer app → **WhatsApp → Configuration** (or the webhook panel on API Se
 - Verify token: exactly `WHATSAPP_VERIFY_TOKEN`
 - Subscribe to **messages**
 
-Meta sends `GET /webhook?hub.mode=subscribe&hub.verify_token=…&hub.challenge=…`. A 200 with the challenge means the handshake worked.
+Meta sends `GET /webhook?hub.mode=subscribe&hub.verify_token=…&hub.challenge=…`. A 200 with the challenge means the handshake worked. Live returns that challenge as **HTML** (`res.send`); PR #116 serves `text/plain` + `nosniff`.
 
 Then message the business number from a personal phone. You should get an **interactive menu** (tappable options), not only plain text.
 
@@ -106,7 +110,7 @@ Free-form bot text (and interactive menus) only work inside the **24-hour** wind
 4. Keep `WHATSAPP_APP_SECRET` set. Production rejects unsigned webhook POSTs.
 5. Submit any templates you need outside 24h in WhatsApp Manager.
 6. Add a payment method on the WABA if you will send paid template conversations.
-7. Confirm catalog products with `npm run check:catalog`. **See our cars** sends a live Meta `product_list`; when the customer messages about a car, the bot continues into the finance check.
+7. Confirm catalog products with `npm run check:catalog`. **See our cars** sends a live Meta `product_list`. On live, only a `referred_product` **text** inquiry or an `order` cart advances STOCKLIST — tapping a car (Meta `interactive.type=product`) is dropped after webhook 200 (PR #119), and free-text “I like the Polo” silent-holds (PR #120).
 
 ## 8. How the interactive menu works
 
@@ -115,21 +119,41 @@ Free-form bot text (and interactive menus) only work inside the **24-hour** wind
 | `src/fsm/states.js` | Branching tree: option key → next state; `optionTitles` = button labels |
 | `src/content/copy.js` | Body text above the buttons |
 | `src/transport/whatsapp.js` | Graph `type=interactive` (reply buttons ≤3, else list) |
-| `POST /webhook` | Accepts `text` and `interactive` (`button_reply` / `list_reply`) |
+| `POST /webhook` | Accepts `text`, `interactive` (`button_reply` / `list_reply` only — **not** `product`), catalog `order`, `image`, `document`. Returns **200 before** FSM / Graph media download. |
 
-Staff can still reply in the WhatsApp Business app on the same thread (Coexistence). The bot goes quiet after `help` / `stop` / handover.
+Staff can still reply in the WhatsApp Business app on the same thread (Coexistence). The bot goes quiet after `help` / `stop` / handover, and after any **agent desk** reply (silent takeover until Release to bot — [AGENT_DESK.md](./AGENT_DESK.md)).
+
+Customer images and documents show on the desk when Graph download succeeds **and** the webhook MIME (or, after PR #118, the Graph download MIME) is allowlisted. Meta often labels PDFs `application/octet-stream`; live then stores `(media unavailable)` even though Graph returned `application/pdf`. Other inbound types (audio, video, sticker, …) store a placeholder row and skip the menu. The webhook returns **200 before** media download — a failed download is a permanent `(media unavailable)` row, not a Meta retry. Staff paste/attach images still reach WhatsApp; the desk transcript does not keep those outbound bytes. Details: [OPERATIONS.md](./OPERATIONS.md), [AGENT_DESK.md](./AGENT_DESK.md).
 
 ## Troubleshooting
 
 | Symptom | Check |
 |---|---|
 | Webhook verify fails | `WHATSAPP_VERIFY_TOKEN` matches Meta; URL is `https` and ends with `/webhook` |
+| Browser hitting `/webhook?hub.challenge=…` executes HTML / desk login stolen | Live `GET /webhook` `res.send(challenge)` is `text/html`. Change `WHATSAPP_VERIFY_TOKEN` off `change-me-verify-token`. PR #116. [OPERATIONS.md](./OPERATIONS.md) |
 | POST 403 | `WHATSAPP_APP_SECRET` must match the app that signed the webhook |
 | POST 503 in production | App secret missing |
 | Taps do nothing | Webhook subscribed to **messages**; bot logs show `interactive` inbound |
+| Customer went quiet after typing `ok` / `1` / `thanks` / `yes please` / `good thanks` | Exact free-text labels + off-menu second miss → silent hold. Trailing politeness is not on live `optionLabels` (PR #121). Staff **Release to bot** (or Take over). Details: [OPERATIONS.md](./OPERATIONS.md) |
+| Customer typed `yes` twice; CRM shows licence answered but they never saw it | Shared `yes`/`y`/`1` on employment then licence. Live does not bind free-text to the prompt timestamp (PR #117). |
+| Tapped a car in View catalog; no desk bubble; still on stocklist | Live extract drops `interactive.type=product` after 200 (PR #119). Ask them to type a qualify phrase (`check if i qualify`) or tap **Check if I qualify**, or merge #119. |
+| “I like the Polo” then silence | STOCKLIST copy invites that text; live treats it as off-menu (PR #120). |
+| Licence / payslip PDF on desk is `(media unavailable)` though they sent it | Webhook MIME `application/octet-stream` beats Graph `application/pdf` on live (PR #118). Ask them to resend. |
+| Soft-closed “when can I start …?” restarted the menu | Live reopen keyword `start` is whole-word-in-sentence. Exact-reopen hosts require the whole message to be `hi` / `hello` / `start` / `restart`. [OPERATIONS.md](./OPERATIONS.md) |
+| Customer vanished after staff deleted the desk chat | Soft-delete hides the inbox row; it does not erase WhatsApp or transcripts. Hold-revive clears `agentTakenOver` and undeletes on the next inbound. [AGENT_DESK.md](./AGENT_DESK.md) |
+| Desk says App-Link sent but they never got the form URL | Live auto-tag substring-matches `send it` (`don't send it` still stamps the label). FSM only sends on an **exact** `FINAL_CONSENT` yes. [AGENT_DESK.md](./AGENT_DESK.md) |
+| Reply / labels hit the wrong number after **Message a number** | Emergency Send selects that WA before chrome updates; Assign **Save** re-reads `state.selected`. [AGENT_DESK.md](./AGENT_DESK.md) |
+| Desk download 500 on `Payslip – March.pdf` / similar | Bytes are stored. Live `Content-Disposition` rejects en/em dashes. PR #111. [AGENT_DESK.md](./AGENT_DESK.md) |
+| Bot restarted itself; last inbound never got a menu | Idle Postgres pool drop with no `error` listener (needs `DATABASE_URL`). After webhook 200 Meta will not retry. PR #110. [OPERATIONS.md](./OPERATIONS.md) |
+| Staff Release never completes; that customer stays silent | Live Graph `fetch` / outbound transcript append have no timeout under the per-number session lock. Hung Meta I/O or hung Postgres after Graph OK queues Release until restart. PRs #113 / #114. [OPERATIONS.md](./OPERATIONS.md) |
+| Duplicate row in `data/logs/leads.jsonl` after a deploy | `LEAD_LOGGER=file` appends again if `lastLoggedLeadKey` never landed. [OPERATIONS.md](./OPERATIONS.md) |
+| CRM/Slack never got a handover ping | `AGENT_NOTIFY_WEBHOOK_URL` empty or non-2xx (live does not retry). Unqualified / Send-link / desk takeover do not notify. [OPERATIONS.md](./OPERATIONS.md) |
+| `check:catalog` lists the wrong cars | You left the Melrose `WHATSAPP_CATALOG_ID` / `WHATSAPP_WABA_ID` defaults |
 | Send `#100` | Payload had a non-Graph field (this bot strips `mediaSlot`) |
 | Send `#190` | Token expired — create a system-user token |
 | Send `#131047` | Outside 24h — use a template |
 | Empty replies | Copy key blank or env links unset |
 | `check-meta` Graph fail | Wrong token, phone-number ID, or app does not own that WABA |
 | Coexistence missing | You used migrate/API-only; reconnect with Business app onboarding |
+
+Day-2 webhook, session, and follow-up behaviour: [OPERATIONS.md](./OPERATIONS.md). Staff inbox: [AGENT_DESK.md](./AGENT_DESK.md).
