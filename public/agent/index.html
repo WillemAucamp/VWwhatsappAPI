@@ -2027,10 +2027,21 @@
     el('replyBox').addEventListener('keyup', onComposerInput);
     el('replyBox').addEventListener('click', onComposerInput);
 
+    function setTakeoverReleaseEnabled(on) {
+      el('takeoverBtn').disabled = !on;
+      el('releaseBtn').disabled = !on;
+      el('takeoverBtnBar').disabled = !on;
+      el('releaseBtnBar').disabled = !on;
+    }
+
     async function sendReply() {
       const text = el('replyBox').value.trim();
       const pending = state.pendingImages.slice();
-      if (!state.selected) return;
+      // Pin destination before any await (chat switch mid-batch is a separate
+      // hazard). Multi-image /reply-media always takeOver's; Release mid-batch
+      // would clear the hold, then the next image would silent-takeOver again.
+      const wa = state.selected;
+      if (!wa) return;
       if (!pending.length && !text) return;
       if (state.sending) return;
       state.sending = true;
@@ -2038,11 +2049,13 @@
       hideEmojiPicker();
       el('threadError').textContent = '';
       el('sendBtn').disabled = true;
+      // Keep Release/Takeover inert for the whole batch — only Send was gated.
+      setTakeoverReleaseEnabled(false);
       try {
         if (pending.length) {
           for (let i = 0; i < pending.length; i++) {
             const item = pending[i];
-            await api('/api/chats/' + encodeURIComponent(state.selected) + '/reply-media', {
+            await api('/api/chats/' + encodeURIComponent(wa) + '/reply-media', {
               method: 'POST',
               body: JSON.stringify({
                 imageBase64: item.base64,
@@ -2063,20 +2076,21 @@
           }
           clearPendingImages();
         } else {
-          await api('/api/chats/' + encodeURIComponent(state.selected) + '/reply', {
+          await api('/api/chats/' + encodeURIComponent(wa) + '/reply', {
             method: 'POST',
             body: JSON.stringify({ text }),
           });
           el('replyBox').value = '';
         }
-        await loadThread(state.selected);
+        await loadThread(wa);
         await loadChats(true);
       } catch (err) {
         el('threadError').textContent = err.data && err.data.error ? err.data.error : err.message;
         renderAttachStrip();
       } finally {
         state.sending = false;
-        el('sendBtn').disabled = false;
+        el('sendBtn').disabled = !state.selected;
+        setTakeoverReleaseEnabled(Boolean(state.selected));
       }
     }
 
@@ -2451,6 +2465,12 @@
     async function doTakeover() {
       closeMenus();
       if (!state.selected) return;
+      // /reply and /reply-media silent-takeOver; do not race a multi-image send.
+      if (state.sending) {
+        el('threadError').textContent =
+          'Wait for the current send to finish before taking over.';
+        return;
+      }
       try {
         await api('/api/chats/' + encodeURIComponent(state.selected) + '/takeover', {
           method: 'POST',
@@ -2465,6 +2485,14 @@
     async function doRelease() {
       closeMenus();
       if (!state.selected) return;
+      // Releasing mid multi-image batch clears the hold; later /reply-media
+      // images call takeOver again and leave the customer in quiet hold while
+      // staff believe the bot has resumed.
+      if (state.sending) {
+        el('threadError').textContent =
+          'Wait for the current send to finish before releasing to the bot.';
+        return;
+      }
       try {
         await api('/api/chats/' + encodeURIComponent(state.selected) + '/release', {
           method: 'POST',
