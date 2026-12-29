@@ -752,10 +752,48 @@ async function testInboxSurvivesHangingLabels() {
   }
 }
 
+function testReleaseBlockedWhileSending() {
+  const html = fs.readFileSync(
+    path.join(__dirname, '../public/agent/index.html'),
+    'utf8'
+  );
+  assert.ok(
+    /async function sendReply\(\) \{[\s\S]*?setTakeoverReleaseEnabled\(false\)/.test(html),
+    'sendReply must disable Release/Takeover for the whole send batch'
+  );
+  assert.ok(
+    /async function doRelease\(\) \{[\s\S]*?if \(state\.sending\) \{[\s\S]*?Wait for the current send to finish before releasing/.test(
+      html
+    ),
+    'doRelease must refuse while a send is in flight'
+  );
+  assert.ok(
+    /async function doTakeover\(\) \{[\s\S]*?if \(state\.sending\) \{/.test(html),
+    'doTakeover must refuse while a send is in flight'
+  );
+  assert.ok(
+    /async function sendReply\(\) \{[\s\S]*?const wa = state\.selected;/.test(html),
+    'sendReply must pin the destination WA before any await'
+  );
+  assert.ok(
+    html.includes("encodeURIComponent(wa) + '/reply-media'"),
+    'multi-image send must POST reply-media to the pinned WA'
+  );
+  assert.ok(
+    !/await api\('\/api\/chats\/' \+ encodeURIComponent\(state\.selected\) \+ '\/reply-media'/.test(
+      html
+    ),
+    'reply-media must not re-read state.selected each batch iteration'
+  );
+  // eslint-disable-next-line no-console
+  console.log('✓ Release/Takeover blocked while multi-image send is in flight');
+}
+
 async function main() {
   await testMessageStoreAndApis();
   await testThreadOpenReturnsWhenLabelWriteFails();
   await testInboxSurvivesHangingLabels();
+  testReleaseBlockedWhileSending();
   // eslint-disable-next-line no-console
   console.log('\nagent desk tests passed.');
 }
