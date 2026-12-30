@@ -10,6 +10,10 @@ const {
   extractInboundMessage,
   createWebhookRouter,
 } = require('../src/routes/webhook');
+const {
+  assertInboundMedia,
+  MAX_DOCUMENT_BYTES,
+} = require('../src/agent/inboundMedia');
 const { createInboundDedupe } = require('../src/webhook/inboundDedupe');
 const { createMessageStore } = require('../src/agent/messageStore');
 const { MemorySessionStore } = require('../src/session/store');
@@ -69,6 +73,119 @@ function testExtractImageAndDocument() {
   assert.strictEqual(loc.skipFsm, true);
   // eslint-disable-next-line no-console
   console.log('✓ extractInboundMessage stores image/document and placeholder types');
+}
+
+function testAssertInboundDocumentAllowsMeta100Mb() {
+  assert.strictEqual(MAX_DOCUMENT_BYTES, 100 * 1024 * 1024);
+  const justOverFormerCap = assertInboundMedia({
+    kind: 'document',
+    mimeType: 'application/pdf',
+    byteLength: 20 * 1024 * 1024 + 50,
+  });
+  assert.strictEqual(justOverFormerCap.mediaKind, 'document');
+  assert.strictEqual(justOverFormerCap.mimeType, 'application/pdf');
+
+  const atMetaCap = assertInboundMedia({
+    kind: 'document',
+    mimeType: 'application/pdf',
+    byteLength: MAX_DOCUMENT_BYTES,
+  });
+  assert.strictEqual(atMetaCap.mediaKind, 'document');
+
+  assert.throws(
+    () =>
+      assertInboundMedia({
+        kind: 'document',
+        mimeType: 'application/pdf',
+        byteLength: MAX_DOCUMENT_BYTES + 1,
+      }),
+    (err) => err && err.code === 'INBOUND_MEDIA_TOO_LARGE'
+  );
+  // eslint-disable-next-line no-console
+  console.log('✓ assertInboundMedia keeps WhatsApp-legal docs up to 100MB');
+}
+
+async function testWebhookKeepsLargeFinanceDocument() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inbound-doc-large-'));
+  const messageStore = createMessageStore(dir);
+  const handled = [];
+  const engine = {
+    handleInbound: async (from, text) => {
+      handled.push({ from, text });
+    },
+  };
+  // Just over the former 20MB cap — Meta allows inbound docs up to 100MB.
+  const pdf = Buffer.alloc(20 * 1024 * 1024 + 50, 0x25);
+  const app = express();
+  app.use(express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = Buffer.from(buf);
+    },
+  }));
+  app.use(
+    '/webhook',
+    createWebhookRouter({
+      engine,
+      requireSignature: false,
+      inboundDedupe: createInboundDedupe(),
+      messageStore,
+      downloadMediaFn: async () => ({
+        buffer: pdf,
+        mimeType: 'application/pdf',
+        fileSize: pdf.length,
+      }),
+    })
+  );
+
+  const { server, port } = await listen(app);
+  try {
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.doc.large.1',
+                    from: '27829990002',
+                    type: 'document',
+                    document: {
+                      id: 'mid.doc.large',
+                      mime_type: 'application/pdf',
+                      filename: 'Bank Statement.pdf',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const res = await postJson(port, '/webhook', payload);
+    assert.strictEqual(res.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.strictEqual(handled.length, 0, 'FSM must not run for inbound documents');
+    const messages = await messageStore.listMessages('27829990002');
+    assert.strictEqual(messages.length, 1);
+    assert.strictEqual(messages[0].mediaKind, 'document');
+    assert.strictEqual(messages[0].hasMedia, true);
+    assert.ok(
+      !String(messages[0].text).includes('media unavailable'),
+      '20MB+ finance docs must keep bytes after Graph download'
+    );
+    assert.strictEqual(messages[0].text, '[Document: Bank Statement.pdf]');
+    const media = await messageStore.readMedia('27829990002', messages[0].id);
+    assert.ok(media);
+    assert.strictEqual(media.buffer.length, pdf.length);
+    // eslint-disable-next-line no-console
+    console.log('✓ webhook keeps 20MB+ inbound PDF bytes for the desk');
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function testWebhookStoresMediaAndSkipsFsm() {
@@ -340,6 +457,8 @@ async function testFailedPlaceholderPersistAllowsMetaRetry() {
 
 async function main() {
   testExtractImageAndDocument();
+  testAssertInboundDocumentAllowsMeta100Mb();
+  await testWebhookKeepsLargeFinanceDocument();
   await testWebhookStoresMediaAndSkipsFsm();
   await testWebhookStoresAudioWithoutFsm();
   await testPersistRetriesWithoutExtras();

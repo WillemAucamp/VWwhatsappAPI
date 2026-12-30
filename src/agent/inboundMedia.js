@@ -20,7 +20,8 @@ const DOCUMENT_MIME_TYPES = new Set([
 ]);
 
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
-const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
+// Meta Cloud API allows inbound customer documents up to 100MB.
+const MAX_DOCUMENT_BYTES = 100 * 1024 * 1024;
 
 function normalizeMime(mimeType) {
   const mime = String(mimeType || '')
@@ -91,7 +92,7 @@ function assertInboundMedia({ kind, mimeType, byteLength }) {
       throw err;
     }
     if (!byteLength || byteLength > MAX_DOCUMENT_BYTES) {
-      const err = new Error('Inbound document must be under 20MB');
+      const err = new Error('Inbound document must be under 100MB');
       err.code = 'INBOUND_MEDIA_TOO_LARGE';
       err.status = 413;
       throw err;
