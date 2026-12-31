@@ -8,6 +8,7 @@ const express = require('express');
 
 const {
   extractInboundMessage,
+  extractMessageEcho,
   createWebhookRouter,
 } = require('../src/routes/webhook');
 const { createInboundDedupe } = require('../src/webhook/inboundDedupe');
@@ -338,8 +339,49 @@ async function testFailedPlaceholderPersistAllowsMetaRetry() {
   }
 }
 
+function testExtractMessageEcho() {
+  const text = extractMessageEcho({
+    from: '27111222333',
+    to: '27821234567',
+    id: 'wamid.echo.text',
+    type: 'text',
+    text: { body: 'Staff reply from phone' },
+  });
+  assert.deepStrictEqual(text, {
+    to: '27821234567',
+    text: 'Staff reply from phone',
+    wamid: 'wamid.echo.text',
+  });
+
+  assert.strictEqual(
+    extractMessageEcho({
+      from: '27111222333',
+      to_user_id: 'US.13491208655302741918',
+      id: 'wamid.echo.bsuid',
+      type: 'text',
+      text: { body: 'no phone' },
+    }),
+    null,
+    'BSUID-only echoes must not invent a phone-like destination'
+  );
+
+  const image = extractMessageEcho({
+    from: '27111222333',
+    to: '+27 82 123 4567',
+    id: 'wamid.echo.img',
+    type: 'image',
+    image: { id: 'mid.1', caption: 'Quote photo' },
+  });
+  assert.strictEqual(image.to, '27821234567');
+  assert.strictEqual(image.text, 'Quote photo');
+
+  // eslint-disable-next-line no-console
+  console.log('✓ extractMessageEcho maps Business-app staff sends');
+}
+
 async function main() {
   testExtractImageAndDocument();
+  testExtractMessageEcho();
   await testWebhookStoresMediaAndSkipsFsm();
   await testWebhookStoresAudioWithoutFsm();
   await testPersistRetriesWithoutExtras();

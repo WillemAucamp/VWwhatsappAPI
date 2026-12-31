@@ -70,7 +70,7 @@ Developer app → **WhatsApp → Configuration** (or the webhook panel on API Se
 
 - Callback URL: `{PUBLIC_BASE_URL}/webhook`
 - Verify token: exactly `WHATSAPP_VERIFY_TOKEN`
-- Subscribe to **messages**
+- Subscribe to **messages** and **smb_message_echoes** (Coexistence: Business-app staff replies must echo to the bot so the desk records them and the FSM goes quiet)
 
 Meta sends `GET /webhook?hub.mode=subscribe&hub.verify_token=…&hub.challenge=…`. A 200 with the challenge means the handshake worked.
 

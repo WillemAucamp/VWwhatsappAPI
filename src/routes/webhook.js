@@ -166,6 +166,53 @@ function fallbackInbound(message) {
   };
 }
 
+/**
+ * Coexistence: staff send from WhatsApp Business app → smb_message_echoes.
+ * Customer phone is `to` (omitted for username/BSUID-only users — skip those).
+ * @returns {{to: string, text: string, wamid: string|null}|null}
+ */
+function extractMessageEcho(echo) {
+  if (!echo || echo.to == null || echo.to === '') return null;
+  const to = String(echo.to).replace(/\D/g, '');
+  if (!to) return null;
+
+  const type = String(echo.type || 'unknown');
+  let text = '';
+  if (type === 'text') {
+    const body = echo.text && echo.text.body;
+    if (body == null || String(body) === '') return null;
+    text = String(body);
+  } else if (type === 'image') {
+    const image = echo.image || {};
+    const cap = image.caption != null ? String(image.caption).trim() : '';
+    text = cap || '[Image]';
+  } else if (type === 'document') {
+    const doc = echo.document || {};
+    const name = doc.filename ? String(doc.filename) : 'file';
+    const cap = doc.caption != null ? String(doc.caption).trim() : '';
+    text = cap ? `${cap}\n[Document: ${name}]` : `[Document: ${name}]`;
+  } else if (type === 'audio' || type === 'voice') text = '[Audio]';
+  else if (type === 'video') text = '[Video]';
+  else if (type === 'sticker') text = '[Sticker]';
+  else if (type === 'location') {
+    const loc = echo.location || {};
+    const label = loc.name || loc.address || '';
+    text = label ? `[Location: ${label}]` : '[Location]';
+  } else if (type === 'contacts') text = '[Contact]';
+  else if (type === 'reaction') {
+    const emoji = echo.reaction && echo.reaction.emoji;
+    text = emoji ? `[Reaction: ${emoji}]` : '[Reaction]';
+  } else if (type === 'edit') text = '[WhatsApp edit]';
+  else if (type === 'revoke') text = '[WhatsApp revoke]';
+  else text = `[WhatsApp ${type}]`;
+
+  return {
+    to,
+    text,
+    wamid: echo.id != null ? String(echo.id) : null,
+  };
+}
+
 async function persistDeskRow(messageStore, row) {
   if (!messageStore || typeof messageStore.append !== 'function') return false;
   try {
@@ -291,6 +338,46 @@ function createWebhookRouter({
         const changes = entry.changes || [];
         for (const change of changes) {
           const value = change.value || {};
+
+          // Coexistence Business-app staff sends (must quiet the bot + land on desk).
+          const echoes = value.message_echoes || [];
+          for (const echo of echoes) {
+            const outbound = extractMessageEcho(echo);
+            if (!outbound) continue;
+            diagnostics.recordInbound({
+              from: outbound.to,
+              type: `echo:${echo.type || 'unknown'}`,
+            });
+            const echoId = echo.id || null;
+            if (!dedupe.begin(echoId)) continue;
+            try {
+              const saved = await persistDeskRow(messageStore, {
+                waNumber: outbound.to,
+                direction: 'out',
+                source: 'agent',
+                text: outbound.text,
+                wamid: outbound.wamid,
+              });
+              if (messageStore && !saved) {
+                throw new Error('transcript append failed for smb_message_echo');
+              }
+              if (engine && typeof engine.takeOver === 'function') {
+                await engine.takeOver(outbound.to, { silent: true });
+              }
+              diagnostics.recordHandled();
+              dedupe.commit(echoId);
+            } catch (err) {
+              diagnostics.recordHandleError(err);
+              dedupe.release(echoId);
+              // eslint-disable-next-line no-console
+              console.error('[webhook] smb_message_echo processing error', {
+                messageId: echoId,
+                to: outbound.to,
+                message: err && err.message ? err.message : String(err),
+              });
+            }
+          }
+
           const messages = value.messages || [];
           for (const message of messages) {
             const inbound = extractInboundMessage(message);
@@ -416,5 +503,6 @@ module.exports = {
   createWebhookRouter,
   verifyWhatsAppSignature,
   extractInboundMessage,
+  extractMessageEcho,
   persistInboundMedia,
 };

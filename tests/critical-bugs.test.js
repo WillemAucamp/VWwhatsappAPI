@@ -258,6 +258,184 @@ async function testConcurrentInboundSerialization() {
   console.log('✓ concurrent inbound messages serialize per WhatsApp number');
 }
 
+async function testSmbMessageEchoQuietsBotAndLandsOnDesk() {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const express = require('express');
+  const { createWebhookRouter } = require('../src/routes/webhook');
+  const { createInboundDedupe } = require('../src/webhook/inboundDedupe');
+  const { createMessageStore } = require('../src/agent/messageStore');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smb-echo-'));
+  const messageStore = createMessageStore(dir);
+  const sessionStore = new MemorySessionStore();
+  const sent = [];
+  const engine = new FsmEngine({
+    sessionStore,
+    leadLogger: new CapturingLogger(),
+    sendMessage: async (to, payload) => {
+      sent.push({ to, payload });
+      return { messages: [{ id: `wamid.bot.${sent.length}` }] };
+    },
+    options: { stubMarker: true },
+  });
+
+  const app = express();
+  app.use(
+    express.json({
+      verify: (req, _res, buf) => {
+        req.rawBody = Buffer.from(buf);
+      },
+    })
+  );
+  app.use(
+    '/webhook',
+    createWebhookRouter({
+      engine,
+      requireSignature: false,
+      inboundDedupe: createInboundDedupe(),
+      messageStore,
+    })
+  );
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const port = server.address().port;
+  const wa = '27821110031';
+
+  async function post(body) {
+    return fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  try {
+    const customerHi = await post({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messages: [
+                  {
+                    from: wa,
+                    id: 'wamid.in.hi',
+                    type: 'text',
+                    text: { body: 'hi' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    assert.strictEqual(customerHi.status, 200);
+    await new Promise((r) => setTimeout(r, 60));
+
+    const echo = await post({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'smb_message_echoes',
+              value: {
+                messaging_product: 'whatsapp',
+                metadata: {
+                  display_phone_number: '27111222333',
+                  phone_number_id: '999',
+                },
+                message_echoes: [
+                  {
+                    from: '27111222333',
+                    to: wa,
+                    id: 'wamid.echo.staff',
+                    timestamp: '1739321024',
+                    type: 'text',
+                    text: {
+                      body: 'Hi, Willem here — I can help with finance.',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    assert.strictEqual(echo.status, 200);
+    await new Promise((r) => setTimeout(r, 60));
+
+    const thread = await messageStore.listMessages(wa);
+    assert.ok(
+      thread.some(
+        (m) =>
+          m.direction === 'out' &&
+          m.source === 'agent' &&
+          String(m.text).includes('Willem here')
+      ),
+      'Business-app staff echo must land on the desk transcript'
+    );
+
+    const held = await sessionStore.get(wa);
+    assert.strictEqual(held.agentTakenOver, true);
+    assert.strictEqual(held.status, 'quiet');
+
+    const botSendsBefore = sent.length;
+    const customerFollowUp = await post({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messages: [
+                  {
+                    from: wa,
+                    id: 'wamid.in.follow',
+                    type: 'text',
+                    text: { body: 'thanks, what is the price?' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    assert.strictEqual(customerFollowUp.status, 200);
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.strictEqual(
+      sent.length,
+      botSendsBefore,
+      'bot must stay quiet after Business-app staff echo takeOver'
+    );
+    const stillHeld = await sessionStore.get(wa);
+    assert.strictEqual(stillHeld.agentTakenOver, true);
+    assert.notStrictEqual(
+      stillHeld.currentState,
+      'OFF_MENU_RECOVERY',
+      'customer follow-up must not advance FSM while staff hold is active'
+    );
+
+    // eslint-disable-next-line no-console
+    console.log(
+      '✓ smb_message_echoes lands on desk, silent takeOver, bot stays quiet'
+    );
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+}
+
 async function main() {
   // eslint-disable-next-line no-console
   console.log('Running critical-bug regression tests…\n');
@@ -265,6 +443,7 @@ async function main() {
   await testSignatureHelpers();
   await testWebhookRejectsForgedRequests();
   await testConcurrentInboundSerialization();
+  await testSmbMessageEchoQuietsBotAndLandsOnDesk();
   // eslint-disable-next-line no-console
   console.log('\nAll critical-bug regression tests passed.');
 }
