@@ -16,6 +16,9 @@ const DOCUMENT_MIME_TYPES = new Set([
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.ms-excel',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  // Meta Cloud API official document types (same 100MB class as PDF/DOCX).
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'text/plain',
 ]);
 
@@ -50,6 +53,10 @@ function extensionForMime(mimeType) {
       return 'xls';
     case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
       return 'xlsx';
+    case 'application/vnd.ms-powerpoint':
+      return 'ppt';
+    case 'application/vnd.openxmlformats-officedocument.presentationml.presentation':
+      return 'pptx';
     case 'text/plain':
       return 'txt';
     default:
