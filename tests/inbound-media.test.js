@@ -10,9 +10,17 @@ const {
   extractInboundMessage,
   createWebhookRouter,
 } = require('../src/routes/webhook');
+const {
+  assertInboundMedia,
+  extensionForMime,
+} = require('../src/agent/inboundMedia');
 const { createInboundDedupe } = require('../src/webhook/inboundDedupe');
 const { createMessageStore } = require('../src/agent/messageStore');
 const { MemorySessionStore } = require('../src/session/store');
+
+const PPTX_MIME =
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+const PPT_MIME = 'application/vnd.ms-powerpoint';
 
 function listen(app) {
   return new Promise((resolve) => {
@@ -69,6 +77,111 @@ function testExtractImageAndDocument() {
   assert.strictEqual(loc.skipFsm, true);
   // eslint-disable-next-line no-console
   console.log('✓ extractInboundMessage stores image/document and placeholder types');
+}
+
+function testPowerPointMimeAllowlist() {
+  const pptx = assertInboundMedia({
+    kind: 'document',
+    mimeType: PPTX_MIME,
+    byteLength: 4096,
+  });
+  assert.strictEqual(pptx.mimeType, PPTX_MIME);
+  assert.strictEqual(pptx.mediaKind, 'document');
+  assert.strictEqual(extensionForMime(PPTX_MIME), 'pptx');
+
+  const ppt = assertInboundMedia({
+    kind: 'document',
+    mimeType: PPT_MIME,
+    byteLength: 2048,
+  });
+  assert.strictEqual(ppt.mimeType, PPT_MIME);
+  assert.strictEqual(extensionForMime(PPT_MIME), 'ppt');
+  // eslint-disable-next-line no-console
+  console.log('✓ Meta PowerPoint MIME types are allowed for inbound documents');
+}
+
+async function testWebhookStoresPowerPointDocument() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inbound-pptx-'));
+  const messageStore = createMessageStore(dir);
+  const handled = [];
+  const engine = {
+    handleInbound: async (from, text) => {
+      handled.push({ from, text });
+    },
+  };
+  // Minimal ZIP/PPTX-shaped payload; content is irrelevant past the allowlist.
+  const pptxBytes = Buffer.from('PK\x03\x04fake-pptx-for-allowlist-test');
+  const app = express();
+  app.use(express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = Buffer.from(buf);
+    },
+  }));
+  app.use(
+    '/webhook',
+    createWebhookRouter({
+      engine,
+      requireSignature: false,
+      inboundDedupe: createInboundDedupe(),
+      messageStore,
+      downloadMediaFn: async () => ({
+        buffer: pptxBytes,
+        mimeType: PPTX_MIME,
+        fileSize: pptxBytes.length,
+      }),
+    })
+  );
+
+  const { server, port } = await listen(app);
+  try {
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.pptx.1',
+                    from: '27829990042',
+                    type: 'document',
+                    document: {
+                      id: 'mid.pptx',
+                      mime_type: PPTX_MIME,
+                      filename: 'Offer-deck.pptx',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const res = await postJson(port, '/webhook', payload);
+    assert.strictEqual(res.status, 200);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.strictEqual(handled.length, 0, 'FSM must not run for inbound documents');
+    const messages = await messageStore.listMessages('27829990042');
+    assert.strictEqual(messages.length, 1);
+    assert.ok(
+      !String(messages[0].text).includes('media unavailable'),
+      'pptx must not degrade to media-unavailable placeholder'
+    );
+    assert.strictEqual(messages[0].mediaKind, 'document');
+    assert.strictEqual(messages[0].hasMedia, true);
+    assert.strictEqual(messages[0].mediaMime, PPTX_MIME);
+    assert.strictEqual(messages[0].mediaFilename, 'Offer-deck.pptx');
+    const media = await messageStore.readMedia('27829990042', messages[0].id);
+    assert.ok(media);
+    assert.strictEqual(media.buffer.length, pptxBytes.length);
+    // eslint-disable-next-line no-console
+    console.log('✓ webhook stores inbound PowerPoint (.pptx) bytes for the desk');
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function testWebhookStoresMediaAndSkipsFsm() {
@@ -340,6 +453,8 @@ async function testFailedPlaceholderPersistAllowsMetaRetry() {
 
 async function main() {
   testExtractImageAndDocument();
+  testPowerPointMimeAllowlist();
+  await testWebhookStoresPowerPointDocument();
   await testWebhookStoresMediaAndSkipsFsm();
   await testWebhookStoresAudioWithoutFsm();
   await testPersistRetriesWithoutExtras();
