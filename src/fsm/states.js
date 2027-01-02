@@ -461,6 +461,15 @@ const STATES = {
         'yes, send it now',
         'consent_yes',
         'send',
+        // Prompt ends "Ready for me to send it?" — echo/affirmations that are
+        // not covered by trailing-politeness (PR121) or ok/sure/yeah (PR95).
+        'ready',
+        "i'm ready",
+        'i am ready',
+        'im ready',
+        'go ahead',
+        'please send it',
+        'yebo',
       ],
       consent_no: [
         'no',
@@ -470,6 +479,11 @@ const STATES = {
         'consent_no',
         'later',
         'not now',
+        // Prompt-echo declines (must stay distinct from bare "ready").
+        'not ready',
+        "i'm not ready",
+        'i am not ready',
+        'im not ready',
       ],
     },
   },
